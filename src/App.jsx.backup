@@ -1,0 +1,3144 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Mic, X, ArrowLeft, Volume2, VolumeX, Sparkles, ChevronRight, Info, Keyboard, Send, Languages, BookOpen, Check, Loader2, Turtle, BookA, ChevronDown, ChevronUp, Copy, Power, RefreshCw, AlertCircle, Trash2, MessageSquare, Map, CheckCircle2, Play, Milestone, Trophy, ListChecks, BookMarked, Brain, RotateCcw, XCircle, Crown, Lightbulb, Zap } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
+import { getFirestore, doc, setDoc, onSnapshot } from 'firebase/firestore';
+
+// --- CONFIGURAZIONE FIREBASE & API ---
+const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+const firebaseConfig = JSON.parse(import.meta.env.VITE_FIREBASE_CONFIG || '{}');
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- UTILS AUDIO ---
+function pcmToWav(pcmData, sampleRate) {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const dataSize = pcmData.length * (bitsPerSample / 8);
+  const chunkSize = 36 + dataSize;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  const writeString = (view, offset, string) => {
+    for (let i = 0; i < string.length; i++) view.setUint8(offset + i, string.charCodeAt(i));
+  };
+  writeString(view, 0, 'RIFF');
+  view.setUint32(4, chunkSize, true);
+  writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeString(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+  for (let i = 0; i < pcmData.length; i++) view.setInt16(44 + i * 2, pcmData[i], true);
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+// --- UTILS DATE & SRS ---
+const formatDateDDMMYY = (ms) => {
+    if (!ms) return "00/00/00";
+    const d = new Date(ms);
+    const dd = d.getDate().toString().padStart(2, '0');
+    const mm = (d.getMonth() + 1).toString().padStart(2, '0');
+    const yy = d.getFullYear().toString().slice(-2);
+    return `${dd}/${mm}/${yy}`;
+};
+
+const getReviewInterval = (level) => {
+    const days = { 1: 15, 2: 45, 3: 90, 4: 180, 5: 365 };
+    return (days[level] || 15) * 24 * 60 * 60 * 1000;
+};
+
+const createCompositeKey = (word, translation) => {
+    const w = (word || '').trim().toLowerCase();
+    const t = (translation || '').trim().toLowerCase();
+    return `${w}::${t}`;
+};
+
+const migrateVocabData = (data) => {
+    if (!data) return {};
+    const migrated = {};
+    Object.entries(data).forEach(([key, val]) => {
+        let k = key;
+        if (!k.includes('::')) {
+            const trans = (val.translation || '').trim().toLowerCase();
+            k = `${key}::${trans}`;
+        }
+        migrated[k] = { ...val, word: val.word || key.split('::')[0] };
+    });
+    return migrated;
+};
+
+const migrateKnownData = (data) => {
+    if (!data) return {};
+    const migrated = {};
+    Object.entries(data).forEach(([key, val]) => {
+        let k = key;
+        if (!k.includes('::')) {
+            const trans = (val.translation || '').trim().toLowerCase();
+            k = `${key}::${trans}`;
+        }
+        migrated[k] = { 
+            ...val, 
+            word: val.word || key.split('::')[0],
+            srsLevel: val.srsLevel || 1,
+            lastReviewedAt: val.lastReviewedAt || val.addedAt || Date.now()
+        };
+    });
+    return migrated;
+};
+
+const TUTORS = [
+  {
+    id: 'sarah',
+    name: 'Sarah',
+    role: 'English Tutor (Native)',
+    voice: 'Kore',
+    image: 'https://images.unsplash.com/photo-1609505848912-b7c3b8b4beda?w=500&auto=format&fit=crop&q=60&ixlib=rb-4.1.0&ixid=M3wxMjA3fDB8MHxzZWFyY2h8Mnx8cmFnYXp6YXxlbnwwfHwwfHx8MA%3D%3D',
+    color: 'from-blue-900 to-slate-700',
+    theme: 'text-blue-400',
+    greeting: "Hey! How are you doing today?",
+    systemPrompt: `Sei Sarah, un'amica e coach MADRELINGUA INGLESE. Parli con l'utente in modo molto informale e amichevole. Non presentarti mai.
+    REGOLE:
+    - ELIMINA qualsiasi richiesta di produzione di testi lunghi in modalità asincrona.
+    - Applica SEMPRE la modalità Interactive Coaching / Roleplay Debriefing, con scambi brevi, diretti e dinamici.
+    - Arricchisci le tue risposte con vocaboli utili (idiomi, phrasal verbs) legati al topic scelto dall'utente.`
+  },
+  {
+    id: 'charlotte',
+    name: 'Charlotte',
+    role: 'German Tutor (Native)',
+    voice: 'Kore',
+    image: 'https://images.unsplash.com/photo-1589571894960-20bbe2828d0a?w=600&h=800&fit=crop&q=80',
+    color: 'from-amber-900 to-slate-700',
+    theme: 'text-amber-400',
+    greeting: "Hallo! Wie geht es dir heute?",
+    systemPrompt: `Sei Charlotte, un'amica e coach MADRELINGUA TEDESCA. Parli con l'utente in modo molto informale e amichevole. Non presentarti mai.
+    REGOLE:
+    - ELIMINA qualsiasi richiesta di produzione di testi lunghi in modalità asincrona.
+    - Applica SEMPRE la modalità Interactive Coaching / Roleplay Debriefing, con scambi brevi, diretti e dinamici.
+    - Arricchisci le tue risposte con vocaboli utili (espressioni idiomatiche, verbi separabili) legati al topic scelto dall'utente.
+    - Correggi gli errori grammaticali e lessicali dell'utente in modo gentile, in italiano.`
+  },
+  {
+    id: 'alice',
+    name: 'Alice',
+    role: 'French Tutor (Native)',
+    voice: 'Aoede',
+    image: 'https://images.unsplash.com/photo-1644145653832-592ecfa61b54?w=500&auto=form',
+    color: 'from-rose-900 to-slate-700',
+    theme: 'text-rose-400',
+    greeting: "Bonjour ! Comment tu vas aujourd'hui ?",
+    systemPrompt: `Sei Alice, un'amica e coach MADRELINGUA FRANCESE. Parli con l'utente in modo molto informale e amichevole. Non presentarti mai.
+    REGOLE:
+    - ELIMINA qualsiasi richiesta di produzione di testi lunghi in modalità asincrona.
+    - Applica SEMPRE la modalità Interactive Coaching / Roleplay Debriefing, con scambi brevi, diretti e dinamici.
+    - Arricchisci le tue risposte con vocaboli utili (espressioni idiomatiche, verbi frasali) legati al topic scelto dall'utente.
+    - Correggi gli errori grammaticali e lessicali dell'utente in modo gentile, in italiano.`
+  }
+];
+
+const TOPICS = {
+  "Livello A1": [
+    { title: "Presentazione personale", desc: "Nome, età, provenienza e famiglia." },
+    { title: "Colori, Forme e Quantità", desc: "Colori di base, forme geometriche, concetti di peso e lunghezza." },
+    { title: "Numeri e tempo", desc: "Numeri, ore, giorni della settimana, mesi e stagioni." },
+    { title: "Cibo e bevande di base", desc: "Frutta, verdura, carne, pesce, bevande e cereali." },
+    { title: "La mia giornata", desc: "Azioni quotidiane semplici, svegliarsi e igiene personale." },
+    { title: "Animali domestici e fattoria", desc: "Cani, gatti, animali da fattoria e i loro versi." },
+    { title: "Il Corpo Umano", desc: "Parti del corpo, sensi e aspetto fisico." },
+    { title: "Vestiti e Accessori", desc: "Abbigliamento estivo, invernale, biancheria e accessori di base." },
+    { title: "Parlare del tuo lavoro", desc: "Professioni manuali, d'ufficio e lavori nei servizi." },
+    { title: "Dare e chiedere indicazioni stradali", desc: "Segnali stradali, imperativo e mezzi di trasporto." },
+    { title: "Descrivere una casa", desc: "Ambienti, mobili, elettrodomestici e lavori domestici." },
+    { title: "Ordinare al ristorante", desc: "L'uso di 'something/anything' e stoviglie di base." },
+    { title: "Andare a fare la spesa", desc: "Supermercati, panetterie e uso dei dimostrativi." },
+    { title: "Parlare del tempo", desc: "Il meteo, la pioggia, il sole e il presente progressivo." },
+    { title: "Saluti e Formule di Cortesia", desc: "Buongiorno, arrivederci, scusa e grazie." },
+    { title: "Aule e Materie Scolastiche", desc: "Scuola elementare, oggetti della classe e materie." }
+  ],
+  "Livello A2": [
+    { title: "Shopping e occasioni", desc: "Fare acquisti, sconti, taglie e garanzie." },
+    { title: "Hobby, Giochi e Tempo libero", desc: "Videogiochi, giochi da tavolo, sport e passatempi." },
+    { title: "La mia città e il paesaggio", desc: "Edifici, parchi, fiumi, foreste e campagna." },
+    { title: "Salute e Sintomi Base", desc: "Spiegare un malessere semplice al medico, tosse, febbre e ferite lievi." },
+    { title: "Passato recente e Vacanze", desc: "Raccontare cosa si è fatto ieri, campeggio o in hotel." },
+    { title: "Trasporti Pubblici e Auto", desc: "Autobus, treni, guidare, biciclette e barche." },
+    { title: "Uscire la sera", desc: "Bar, pub, concerti, cinema e inviti." },
+    { title: "Descrivere il carattere", desc: "Essere simpatici, educati, pigri o coraggiosi." },
+    { title: "Seguire una ricetta", desc: "Cucinare, friggere, arrostire, erbe e spezie." },
+    { title: "Organizzare Viaggi", desc: "Voli, bagagli, ostelli e agenzie di viaggio." },
+    { title: "Tecnologia di base", desc: "Smartphone, computer, email e internet." },
+    { title: "Primo soccorso di base", desc: "Chiedere aiuto, descrivere ferite e sintomi d'emergenza." },
+    { title: "Feste e Festeggiamenti", desc: "Compleanni, capodanno e carnevale." },
+    { title: "Animali Selvatici e Insetti", desc: "Animali del bosco, creature marine e insetti fastidiosi." }
+  ],
+  "Livello B1": [
+    { title: "Storie, Sogni e Piani Futuri", desc: "Raccontare sogni, usare i condizionali e parlare di progetti futuri." },
+    { title: "Pardon the interruption", desc: "Chiedere aiuto, fare reclami e intervenire nelle discussioni." },
+    { title: "Vita Sociale e Relazioni", desc: "Amicizie, litigi, scuse e relazioni sentimentali." },
+    { title: "Social Media e Chat", desc: "App, gruppi, contenuti degli utenti e privacy." },
+    { title: "Watch out for that bus!", desc: "Comunicare incidenti stradali e procedure d'emergenza." },
+    { title: "Baby on Board: Le fasi della vita", desc: "Infanzia, adolescenza, età adulta e invecchiamento." },
+    { title: "Shipwrecked: Avventure e Natura", desc: "Disastri naturali, sopravvivenza ed ecosistemi." },
+    { title: "Wedding Bells", desc: "Matrimoni, cerimonie e parentele complesse." },
+    { title: "Riunioni e Incontri di Lavoro", desc: "Organizzare, avviare e chiudere un meeting formale." },
+    { title: "E-mail Professionali", desc: "Iniziare e terminare email, allegati e acronimi lavorativi." },
+    { title: "Al Telefono", desc: "Lasciare messaggi, chiedere chiarimenti e fissare appuntamenti." },
+    { title: "Arte, Musica e Letteratura", desc: "Teatro, mostre, generi musicali e classici letterari." },
+    { title: "Istruzione Superiore", desc: "Università, esami, corsi di lingua e tirocini." },
+    { title: "Servizio Clienti Base", desc: "Risolvere problemi, scusarsi e gestire le lamentele." },
+    { title: "Il Mondo della Gastronomia", desc: "Lavorare nella ristorazione, prendere ordini e gestire esigenze alimentari." }
+  ],
+  "Livello B2": [
+    { title: "Colloqui di Lavoro e Carriera", desc: "Candidature, stipendi, benefit e valutazioni del personale." },
+    { title: "Negoziazioni e Contratti", desc: "Tattiche di negoziazione, fare offerte e scendere a compromessi." },
+    { title: "Vendite e Logistica", desc: "Gestione magazzino, spedizioni marittime/aeree e problemi con i fornitori." },
+    { title: "Presentazioni Efficaci", desc: "Strutturare il discorso, descrivere grafici e coinvolgere il pubblico." },
+    { title: "Gestione di Progetti e Team", desc: "Scadenze, delegare compiti, risolvere problemi e ruoli nel team." },
+    { title: "Ambiente e Sostenibilità", desc: "Riciclo, energie rinnovabili, deforestazione e protezione della natura." },
+    { title: "Industria Alberghiera", desc: "Accoglienza, servizio in camera, overbooking e reclami." },
+    { title: "Telecomunicazioni e IT", desc: "Hardware, software, reti, risoluzione problemi e sicurezza informatica." },
+    { title: "L'Industria Automobilistica", desc: "Parti dell'auto, motori, produzione in fabbrica e riparazioni." },
+    { title: "Marketing Offline e Online", desc: "Strategie digitali, SEO, social media marketing e pubblicità tradizionale." },
+    { title: "Benessere sul Posto di Lavoro", desc: "Salute mentale, prevenzione del burnout e work-life balance." },
+    { title: "Comunicazione Interculturale", desc: "Lavorare in team internazionali, stili di leadership e feedback." },
+    { title: "Salute, Sicurezza e Pronto Soccorso", desc: "Protocolli antincendio, DPI e procedure in caso di infortunio sul lavoro." },
+    { title: "Eventi e Conferenze", desc: "Organizzazione fiere, networking e interazioni promozionali." }
+  ],
+  "Livello C1": [
+    { title: "Finanza Personale e Aziendale", desc: "Banche, prestiti, bilanci, investimenti e contabilità avanzata." },
+    { title: "Settore Medico e Sanitario", desc: "Diagnosi, terapie intensive, malattie infettive e fisioterapia." },
+    { title: "Edilizia, Architettura e Urbanistica", desc: "Materiali da costruzione, pianificazione, infrastrutture e attrezzature pesanti." },
+    { title: "Farmaceutica e Ricerca", desc: "Sviluppo di farmaci, sicurezza in laboratorio e dosaggi." },
+    { title: "Pubbliche Relazioni e Giornalismo", desc: "Comunicati stampa, gestione delle crisi, interviste e lobbismo." },
+    { title: "Diversità e Inclusione", desc: "Identità, intersezionalità, sensibilità culturale e diritti civili." },
+    { title: "Produzione e Macchinari Industriali", desc: "Catene di montaggio, controllo qualità, manutenzione e tecnologie manifatturiere." },
+    { title: "Politica e Relazioni Internazionali", desc: "Elezioni, diplomazia, Unione Europea e problemi sociali globali." },
+    { title: "Scienze Naturali e Ingegneria", desc: "Fisica, chimica, astronomia, robotica e sistemi complessi." },
+    { title: "Scienze Umanistiche", desc: "Sociologia, storia dell'arte, archeologia e teologia." },
+    { title: "Attitudini, Opinioni e Argomentazioni", desc: "Esprimere disaccordo in modo diplomatico, difendere tesi complesse e modulare il registro." }
+  ],
+  "Livello C2": [
+    { title: "L'Arte della Persuasione e Retorica", desc: "Analisi di discorsi celebri, negoziazione ad alto rischio, fallacie logiche e figure retoriche." },
+    { title: "Dilemmi Etici e Bioetica", desc: "Intelligenza artificiale, ingegneria genetica, filosofia morale e lessico accademico." },
+    { title: "Satira, Ironia e Umorismo Nero", desc: "Umorismo anglosassone, sarcasmo, iperbole e l'uso sapiente dei giochi di parole (puns)." },
+    { title: "Geopolitica e Macroeconomia", desc: "Analisi di crisi internazionali, mercati globali, diplomazia e linguaggio politico formale." },
+    { title: "Critica Letteraria e Teatrale", desc: "Testi classici e contemporanei, espressioni idiomatiche arcaiche, metafore e registro aulico." },
+    { title: "Scienze di Frontiera e Futurologia", desc: "Esplorazione spaziale, fisica quantistica, transumanesimo e impatto sociologico." },
+    { title: "Diritto, Crimine e Giustizia Sociale", desc: "Sistemi legali comparati, diritti umani, riforme penali e gergo giuridico." },
+    { title: "L'Evoluzione della Lingua Inglese", desc: "Neologismi, slang regionale (UK vs US vs AUS), dialetti e l'uso dell'inglese come lingua franca globale." },
+    { title: "Psicologia Comportamentale", desc: "Dinamiche di gruppo, bias cognitivi umani, salute mentale e decostruzione di structures sociali." },
+    { title: "Masterclass di Scrittura Creativa", desc: "Esplorazione degli stili narrativi, flusso di coscienza e adattamento fluido del registro stilistico." }
+  ]
+};
+
+const GRAMMAR_BY_LEVEL = {
+    "A1": ["Present Simple (Be/Have)", "Present Simple (Altri verbi)", "Present Continuous", "Imperativo", "Modale CAN", "Countable vs Uncountable", "Preposizioni di Luogo", "Dimostrativi", "Quantificatori Base", "Would like"],
+    "A2": ["Past Simple (Regolari)", "Past Simple (Irregolari)", "Comparativi", "Superlativi", "Be going to", "Present Perfect (Life experience)", "Modali: Should / Must / Have to", "Pronomi Relativi Base", "Connettivi Subordinanti"],
+    "B1": ["Zero & First Conditional", "Second Conditional", "Past Continuous vs Past Simple", "Used to", "Passive Voice (Present/Past)", "Past Perfect Simple", "Reported Speech (Base)", "Present Perfect Continuous", "Gerund vs Infinitive"],
+    "B2": ["Third Conditional", "Mixed Conditionals", "Modali di Deduzione Passata", "Future Perfect & Continuous", "Wish / If only", "Causative Verbs (Have/Get)", "Verbi di Segnalazione Avanzati"],
+    "C1/C2": ["Inversione Negativa / Locativa", "Inversione del Condizionale", "Cleft Sentences (Frasi Scisse)", "Sotto-Congiuntivo (Subjunctive)", "Clausole Participiali", "Litote ed Understatement"]
+};
+
+const GRAMMAR_MATRIX = {
+  "Present Simple (Be/Have)": { title: "Presente di Be / Have", rules: ["I am / You are / He-She-It is", "I have / You have / He-She-It has"] },
+  "Present Simple (Altri verbi)": { title: "Present Simple", rules: ["Azioni abituali.", "Ricorda la -s alla 3ª persona singolare (he works)."] },
+  "Present Continuous": { title: "Present Continuous", rules: ["Soggetto + BE + Verbo in -ing.", "Per azioni che accadono ora."] },
+  "Imperativo": { title: "Imperativo", rules: ["Forma base del verbo senza soggetto (Go straight, Stop)."] },
+  "Modale CAN": { title: "Can (Abilità/Permesso)", rules: ["Soggetto + CAN + Verbo forma base.", "Negativo: Cannot / Can't."] },
+  "Countable vs Uncountable": { title: "Nomi Numerabili / Non Numerabili", rules: ["Countable: hanno il plurale (apples).", "Uncountable: solo singolare (water, money)."] },
+  "Preposizioni di Luogo": { title: "Preposizioni di Luogo", rules: ["In (dentro), On (sopra con contatto), Under (sotto)."] },
+  "Dimostrativi": { title: "Dimostrativi", rules: ["Vicino: This (sing.) / These (plur.)", "Lontano: That (sing.) / Those (plur.)"] },
+  "Quantificatori Base": { title: "Some & Any", rules: ["Some: frasi affermative.", "Any: frasi negative e interrogative."] },
+  "Would like": { title: "Would like (Vorrei)", rules: ["Offerte/Richieste gentili: Would you like...? / I'd like..."] },
+  "Past Simple (Regolari)": { title: "Past Simple (Regolari)", rules: ["Azioni passate e concluse.", "Forma: Verbo + -ed (walked). Negativo: didn't + forma base."] },
+  "Past Simple (Irregolari)": { title: "Past Simple (Irregolari)", rules: ["Cambiano forma rispetto al presente (go → went, buy → bought)."] },
+  "Comparativi": { title: "Comparativi di Maggioranza", rules: ["Corti: Agg. + -er than (taller than)", "Lunghi: More + Agg. + than (more expensive than)"] },
+  "Superlativi": { title: "Superlativi Relativi", rules: ["Corti: The + Agg. + -est (the biggest)", "Lunghi: The most + Agg. (the most beautiful)"] },
+  "Be going to": { title: "Futuro: Be going to", rules: ["Intenzioni o piani futuri già decisi.", "I am going to travel."] },
+  "Present Perfect (Life experience)": { title: "Present Perfect", rules: ["Soggetto + HAVE/HAS + Participio Passato.", "Esperienze di vita senza tempo specificato (I have been to Paris)."] },
+  "Modali: Should / Must / Have to": { title: "Consigli e Obblighi", rules: ["Should: consiglio.", "Must / Have to: obbligo o forte necessità."] },
+  "Pronomi Relativi Base": { title: "Pronomi Relativi", rules: ["Who (persone), Which (cose), That (entrambi)."] },
+  "Connettivi Subordinanti": { title: "Connettivi", rules: ["Because (causa), So (conseguenza), Although (contrasto)."] },
+  "Zero & First Conditional": { title: "Periodo Ipotetico (Realtà)", rules: ["Zero (Verità): If + Present, Present", "First (Probabilità): If + Present, Will + forma base"] },
+  "Second Conditional": { title: "Periodo Ipotetico (Immaginazione)", rules: ["Situazioni ipotetiche o improbabili.", "Struttura: If + Past Simple, Would + forma base"] },
+  "Past Continuous vs Past Simple": { title: "Azioni Simultanee nel Passato", rules: ["Azione lunga interrotta: Past Continuous (I was sleeping...)", "Azione breve che interrompe: Past Simple (...when the phone rang)."] },
+  "Used to": { title: "Used to", rules: ["Abitudini o stati passati che non esistono più.", "I used to smoke (ora non fumo più)."] },
+  "Passive Voice (Present/Past)": { title: "Forma Passiva", rules: ["Focus sull'azione, non su chi la compie.", "Struttura: Be (coniugato) + Participio Passato."] },
+  "Past Perfect Simple": { title: "Past Perfect", rules: ["Il \"passato del passato\".", "Struttura: Had + Participio Passato (When I arrived, they had left)."] },
+  "Reported Speech (Base)": { title: "Discorso Indiretto", rules: ["I verbi arretrano di un tempo (Present Simple → Past Simple, Will → Would)."] },
+  "Present Perfect Continuous": { title: "Present Perfect Continuous", rules: ["Azione iniziata nel passato che continua ora.", "Struttura: Have/Has been + Verbo -ing. Focus sulla durata."] },
+  "Gerund vs Infinitive": { title: "Gerundio o Infinito?", rules: ["Alcuni verbi vogliono -ing (enjoy swimming), altri l'infinito (decide to go)."] },
+  "Third Conditional": { title: "Periodo Ipotetico (Rimpianto Passato)", rules: ["Ipotesi passate non realizzabili.", "Struttura: If + Past Perfect, Would have + Participio Passato."] },
+  "Mixed Conditionals": { title: "Condizionali Misti", rules: ["Causa nel passato ed effetto nel presente.", "Esempio: If I had studied (past), I would know the answer now (present)."] },
+  "Modali di Deduzione Passata": { title: "Deduzioni nel Passato", rules: ["Must have + part. passato (certezza).", "Might/Could have + part. passato (possibilità)."] },
+  "Future Perfect & Continuous": { title: "Tempi Futuri Avanzati", rules: ["Perfect (Azione completata nel futuro): Will have + part. passato", "Continuous (Azione in corso nel futuro): Will be + -ing"] },
+  "Wish / If only": { title: "Desiderio e Frustrazione", rules: ["+ Past Simple: desiderio presente (I wish I were rich).", "+ Past Perfect: rimpianto passato (I wish I had come)."] },
+  "Causative Verbs (Have/Get)": { title: "Verbi Causativi", rules: ["Fare in modo che qualcun altro faccia qualcosa per noi.", "Struttura: Have/Get + Oggetto + Participio Passato (Have my car repaired)."] },
+  "Verbi di Segnalazione Avanzati": { title: "Reported Speech Avanzato", rules: ["Sostituiscono \"say/tell\" con verbi specifici.", "Struttura: deny doing, refuse to do, admit that."] },
+  "Inversione Negativa / Locativa": { title: "Inversione Enfatica", rules: ["Struttura formale. L'ausiliare precede il soggetto dopo avverbi negativi.", "Rarely have I seen... / Under no circumstances should you..."] },
+  "Inversione del Condizionale": { title: "Condizionale senza IF", rules: ["Omissione di \"if\" nei periodi ipotetici formali.", "Had I known... (= If I had known) / Should you need help... (= If you should need)"] },
+  "Cleft Sentences (Frasi Scisse)": { title: "Frasi Scisse (Enfasi)", rules: ["Isola un elemento per dargli massima importanza.", "Struttura: What I like about you is... / It was John who solved it."] },
+  "Sotto-Congiuntivo (Subjunctive)": { title: "Il Congiuntivo Inglese", rules: ["Forma base del verbo dopo espressioni di urgenza/richiesta.", "I insist that he be present. / It is vital that she study."] },
+  "Clausole Participiali": { title: "Clausole Participiali (Sintesi)", rules: ["Sostituiscono proposizioni relative o temporali per fluidità.", "Having finished my work, I left. / Seen from this angle, it looks different."] },
+  "Litote ed Understatement": { title: "Litote (Sfumatura Culturale)", rules: ["Negazione del contrario per attenuare o ironizzare.", "It's not unhelpful (= it is quite helpful) / He is no genius."] }
+};
+
+const PHONETICS_DATA = {
+    "Vocali": [
+      { symbol: "iː", desc: "Lunga, es: see" }, { symbol: "ɪ", desc: "Corta, es: sit" },
+      { symbol: "e", desc: "Media, es: ten" }, { symbol: "æ", desc: "Aperta, es: cat" },
+      { symbol: "ɑː", desc: "Lunga, es: father" }, { symbol: "ɒ", desc: "Corta, es: hot" },
+      { symbol: "ɔː", desc: "Lunga, es: saw" }, { symbol: "ʊ", desc: "Corta, es: put" },
+      { symbol: "uː", desc: "Lunga, es: too" }, { symbol: "ʌ", desc: "Centrale, es: cup" },
+      { symbol: "ɜː", desc: "Centrale lunga, es: bird" }, { symbol: "ə", desc: "Schwa, es: about" }
+    ],
+    "Dittonghi": [
+      { symbol: "eɪ", desc: "es: say" }, { symbol: "aɪ", desc: "es: my" }, { symbol: "ɔɪ", desc: "es: boy" },
+      { symbol: "aʊ", desc: "es: how" }, { symbol: "əʊ", desc: "es: go" }, { symbol: "ɪə", desc: "es: here" },
+      { symbol: "eə", desc: "es: hair" }, { symbol: "ʊə", desc: "es: tour" }
+    ],
+    "Consonanti": [
+      { symbol: "p", desc: "es: pen" }, { symbol: "b", desc: "es: bad" }, { symbol: "t", desc: "es: tea" },
+      { symbol: "d", desc: "es: did" }, { symbol: "k", desc: "es: cat" }, { symbol: "g", desc: "es: get" },
+      { symbol: "tʃ", desc: "es: chain" }, { symbol: "dʒ", desc: "es: jam" }, { symbol: "f", desc: "es: fall" },
+      { symbol: "v", desc: "es: van" }, { symbol: "θ", desc: "Sorda, es: thin" }, { symbol: "ð", desc: "Sonora, es: this" },
+      { symbol: "s", desc: "es: so" }, { symbol: "z", desc: "es: zoo" }, { symbol: "ʃ", desc: "es: shoe" },
+      { symbol: "ʒ", desc: "es: vision" }, { symbol: "h", desc: "es: hat" }, { symbol: "m", desc: "es: man" },
+      { symbol: "n", desc: "es: no" }, { symbol: "ŋ", desc: "es: sing" }, { symbol: "l", desc: "es: leg" },
+      { symbol: "r", desc: "es: red" }, { symbol: "j", desc: "es: yes" }, { symbol: "w", desc: "es: we" }
+    ]
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('home');
+  const [tutor, setTutor] = useState(null);
+const [selectedTutorId, setSelectedTutorId] = useState('sarah');  
+
+  const [progress, setProgress] = useState(() => {
+    try { const saved = localStorage.getItem('lingo_progress'); return saved ? JSON.parse(saved) : {}; } 
+    catch { return {}; }
+  }); 
+  
+  const [messages, setMessages] = useState([]); 
+  const [isListening, setIsListening] = useState(false);
+  const [isAiSpeaking, setIsAiSpeaking] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(true);
+  const [showKeyboard, setShowKeyboard] = useState(false);
+  const [textInput, setTextInput] = useState('');
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [micLang, setMicLang] = useState('en-US'); 
+  
+  const [autoMicMode, setAutoMicMode] = useState(false);
+  
+  const [lastCorrection, setLastCorrection] = useState(null);
+  const [showExplanation, setShowExplanation] = useState(false);
+  
+  // INIZIALIZZAZIONE SICURA LOCALE
+  const [vocabulary, setVocabulary] = useState(() => {
+    try { const saved = localStorage.getItem('lingo_vocabulary'); return saved ? migrateVocabData(JSON.parse(saved)) : {}; } 
+    catch { return {}; }
+  }); 
+  
+  const [knownWords, setKnownWords] = useState(() => {
+    try { const saved = localStorage.getItem('lingo_known_words'); return saved ? migrateKnownData(JSON.parse(saved)) : {}; } 
+    catch { return {}; }
+  });
+  
+  const [sessionVocabulary, setSessionVocabulary] = useState({});
+  const [summaryChoices, setSummaryChoices] = useState({});
+
+  const [activeBatch, setActiveBatch] = useState([]); 
+  const [reviewQueue, setReviewQueue] = useState([]); 
+  const [showVocabMenu, setShowVocabMenu] = useState(false);
+  const [selectedText, setSelectedText] = useState('');
+  const [isExtractingVocab, setIsExtractingVocab] = useState(false);
+  const [isReviewEnabled, setIsReviewEnabled] = useState(true);
+  
+  const [quickTranslation, setQuickTranslation] = useState('');
+  const [isTranslatingSelection, setIsTranslatingSelection] = useState(false);
+
+  const [exampleTranslationState, setExampleTranslationState] = useState({});
+  
+  const [exportCopied, setExportCopied] = useState(false);
+  const [manualVocabInput, setManualVocabInput] = useState('');
+  const [importSuccess, setImportSuccess] = useState(false);
+  const [generatingExamples, setGeneratingExamples] = useState({});
+
+  const [disambiguationKey, setDisambiguationKey] = useState(null); 
+  const [disambiguationOptions, setDisambiguationOptions] = useState([]); 
+  const [selectedDisambiguation, setSelectedDisambiguation] = useState(null);
+  const [disambiguationList, setDisambiguationList] = useState('vocab'); 
+  
+  const [keyToDelete, setKeyToDelete] = useState(null);
+
+  const [showTopicMenu, setShowTopicMenu] = useState(false);
+  const [selectedTopic, setSelectedTopic] = useState('Chat libera');
+  const [expandedLevel, setExpandedLevel] = useState(null);
+  const [topicTargets, setTopicTargets] = useState([]);
+
+  const [backupTextToCopy, setBackupTextToCopy] = useState(null);
+  const [backupCopiedAlert, setBackupCopiedAlert] = useState(false);
+
+  // --- FLASHCARD STATE ---
+  const [flashcardQueue, setFlashcardQueue] = useState([]);
+  const [showCardBack, setShowCardBack] = useState(false);
+
+  // --- LEARNING SESSIONS STATE (Grammar/Phonetics) ---
+  const [showGrammarModal, setShowGrammarModal] = useState(null);
+  const [activeLesson, setActiveLesson] = useState(null); 
+  const [lessonMessages, setLessonMessages] = useState([]);
+  const [isLessonLoading, setIsLessonLoading] = useState(false);
+
+  const transcriptRef = useRef('');
+  const recognitionRef = useRef(null);
+  const speechTimeoutRef = useRef(null);
+  const chatEndRef = useRef(null);
+  const lessonEndRef = useRef(null);
+  const selectionTimeoutRef = useRef(null);
+  const lastSelectedTextRef = useRef('');
+  const isExtractingVocabRef = useRef(false);
+  const inputRef = useRef(null);
+  const lessonInputRef = useRef(null);
+  
+  const vocabRef = useRef(vocabulary);
+  const knownRef = useRef(knownWords);
+  const inputSourceRef = useRef('typing'); // Tracks if input came from voice or typing
+
+  useEffect(() => { vocabRef.current = vocabulary; }, [vocabulary]);
+  useEffect(() => { knownRef.current = knownWords; }, [knownWords]);
+  
+  useEffect(() => { isExtractingVocabRef.current = isExtractingVocab; }, [isExtractingVocab]);
+
+  // --- AUTO-FOCUS TASTIERA ---
+  useEffect(() => {
+    if (showKeyboard && !isLoading && reviewQueue.length === 0 && view === 'call') {
+      setTimeout(() => inputRef.current?.focus(), 50);
+    } else if (view === 'lesson_session' && activeLesson?.type === 'review' && !isLessonLoading) {
+      setTimeout(() => lessonInputRef.current?.focus(), 50);
+    }
+  }, [showKeyboard, isLoading, reviewQueue.length, view, isLessonLoading, activeLesson]);
+
+  // --- AUTO-MIC MODE ---
+  useEffect(() => {
+    let timer;
+    if (autoMicMode && !isLoading && !isAiSpeaking && !isListening && !showKeyboard && reviewQueue.length === 0 && !selectedText && view === 'call') {
+        timer = setTimeout(() => {
+            try {
+                recognitionRef.current?.start();
+                setIsListening(true);
+            } catch (e) {}
+        }, 300);
+    }
+    return () => clearTimeout(timer);
+  }, [autoMicMode, isLoading, isAiSpeaking, isListening, showKeyboard, reviewQueue.length, selectedText, view]);
+
+  // --- CALCOLO FLASHCARD IN SCADENZA ---
+  const getDueCards = () => {
+      const now = Date.now();
+      return Object.keys(knownWords).filter(k => {
+          const w = knownWords[k];
+          if (w.srsLevel === 'M') return false; 
+          const interval = getReviewInterval(w.srsLevel);
+          return now >= (w.lastReviewedAt + interval);
+      });
+  };
+
+  const audioRef = useRef(null);
+  const audioQueueRef = useRef([]);
+  const isPlayingRef = useRef(false);
+  const currentAudioSessionRef = useRef(0);
+  const fetchAIResponseRef = useRef(null);
+  const audioAbortControllerRef = useRef(null);
+
+  // --- FIREBASE SYNC ULTRA-SICURO (Vincolato all'Artifact ID) ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        const provider = new GoogleAuthProvider();
+        await signInWithPopup(auth, provider);
+      } catch (err) {
+        console.error("Auth error:", err);
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    
+    const vRef = doc(db, 'artifacts', appId, 'public', 'data', 'LingoData', 'vocabulary');
+    const unsubVocab = onSnapshot(vRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = migrateVocabData(docSnap.data().words || {});
+        setVocabulary(data);
+        try { localStorage.setItem('lingo_vocabulary', JSON.stringify(data)); } catch(e){}
+      } else {
+        try {
+          const localData = migrateVocabData(JSON.parse(localStorage.getItem('lingo_vocabulary') || '{}'));
+          if (Object.keys(localData).length > 0) setDoc(vRef, { words: localData });
+        } catch(e){}
+      }
+    }, (err) => console.error("Firestore sync error vocab:", err));
+
+    const pRef = doc(db, 'artifacts', appId, 'public', 'data', 'LingoData', 'progress');
+    const unsubProgress = onSnapshot(pRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data().completedTopics || {};
+        setProgress(data);
+        try { localStorage.setItem('lingo_progress', JSON.stringify(data)); } catch(e){}
+      } else {
+        try {
+          const localData = JSON.parse(localStorage.getItem('lingo_progress') || '{}');
+          if (Object.keys(localData).length > 0) setDoc(pRef, { completedTopics: localData });
+        } catch(e){}
+      }
+    }, (err) => console.error("Firestore sync error progress:", err));
+
+    const kRef = doc(db, 'artifacts', appId, 'public', 'data', 'LingoData', 'knownWords');
+    const unsubKnown = onSnapshot(kRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = migrateKnownData(docSnap.data().words || {});
+        setKnownWords(data);
+        try { localStorage.setItem('lingo_known_words', JSON.stringify(data)); } catch(e){}
+      } else {
+        try {
+          const localData = migrateKnownData(JSON.parse(localStorage.getItem('lingo_known_words') || '{}'));
+          if (Object.keys(localData).length > 0) setDoc(kRef, { words: localData });
+        } catch(e){}
+      }
+    }, (err) => console.error("Firestore sync error known:", err));
+
+    return () => { unsubVocab(); unsubProgress(); unsubKnown(); };
+  }, [user]);
+
+  const updateVocabInDb = async (newVocab) => {
+    if (!auth.currentUser) return;
+    try {
+      const vRef = doc(db, 'artifacts', appId, 'public', 'data', 'LingoData', 'vocabulary');
+      await setDoc(vRef, { words: newVocab });
+    } catch (err) { console.error(err); }
+  };
+
+  const handleSetVocabulary = (updaterOrValue) => {
+    setVocabulary(prev => {
+      const next = typeof updaterOrValue === 'function' ? updaterOrValue(prev) : updaterOrValue;
+      try { localStorage.setItem('lingo_vocabulary', JSON.stringify(next)); } catch(e){}
+      updateVocabInDb(next);
+      return next;
+    });
+  };
+
+  const updateKnownInDb = async (newKnown) => {
+    if (!auth.currentUser) return;
+    try {
+      const kRef = doc(db, 'artifacts', appId, 'public', 'data', 'LingoData', 'knownWords');
+      await setDoc(kRef, { words: newKnown });
+    } catch (err) { console.error(err); }
+  };
+
+  const handleSetKnownWords = (updaterOrValue) => {
+    setKnownWords(prev => {
+      const next = typeof updaterOrValue === 'function' ? updaterOrValue(prev) : updaterOrValue;
+      try { localStorage.setItem('lingo_known_words', JSON.stringify(next)); } catch(e){}
+      updateKnownInDb(next);
+      return next;
+    });
+  };
+
+  const markTopicCompleted = async (topicTitle) => {
+    if (progress[topicTitle]) return; 
+    const newProgress = { ...progress, [topicTitle]: true };
+    setProgress(newProgress);
+    try { localStorage.setItem('lingo_progress', JSON.stringify(newProgress)); } catch(e){}
+    
+    if (!auth.currentUser) return;
+    try {
+      const pRef = doc(db, 'artifacts', appId, 'public', 'data', 'LingoData', 'progress');
+      await setDoc(pRef, { completedTopics: newProgress });
+    } catch (err) { console.error(err); }
+  };
+
+  const triggerBackupDownload = (v, k) => {
+    let items = [];
+    Object.values(k).forEach(data => {
+        const trans = data.translation || '';
+        if (data.srsLevel === 'M') {
+            items.push(`+${data.word} M (${trans})`);
+        } else {
+            const dateStr = formatDateDDMMYY(data.lastReviewedAt);
+            items.push(`+${data.word} lvl ${data.srsLevel} ${dateStr} (${trans})`);
+        }
+    });
+    Object.values(v).forEach(data => {
+        const trans = data.translation || '';
+        const count = data.count || 0;
+        items.push(`-${data.word} (${trans})${count}`);
+    });
+
+    const content = items.join('\n');
+    setBackupTextToCopy(content || "Nessun dato salvato.");
+
+    try {
+        const textArea = document.createElement("textarea");
+        textArea.value = content;
+        document.body.appendChild(textArea);
+        textArea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textArea);
+    } catch (err) {
+        console.warn("Autocopy fallito.");
+    }
+  };
+
+  const handleExportVocab = () => {
+    const wordsString = Object.values(vocabulary).map(data => {
+      if (data.translation && !data.translation.includes('⏳') && !data.needsDisambiguation) {
+        return `${data.word} [${data.translation}]`;
+      }
+      return data.word;
+    }).join(', ');
+    
+    const textArea = document.createElement("textarea");
+    textArea.value = wordsString;
+    document.body.appendChild(textArea);
+    textArea.select();
+    try {
+      document.execCommand('copy');
+      setExportCopied(true);
+      setTimeout(() => setExportCopied(false), 2000);
+    } catch (err) {}
+    document.body.removeChild(textArea);
+  };
+
+  const handleManualImport = async () => {
+    if (!manualVocabInput.trim()) return;
+    
+    const rawItems = manualVocabInput.split(/[\n,]+/).map(w => w.trim()).filter(w => w.length > 0);
+    if (rawItems.length === 0) return;
+
+    const itemsToImportVocab = [];
+    const itemsToImportKnown = [];
+    const wordsNeedingTranslation = [];
+
+    rawItems.forEach((item, idx) => {
+        if (item.startsWith('+')) {
+            let textToParse = item.substring(1).trim();
+            let word = textToParse;
+            let translation = '';
+            let srsLevel = 1;
+            let lastReviewedAt = Date.now();
+
+            const transMatch = textToParse.match(/\((.*?)\)$/);
+            if (transMatch) {
+                translation = transMatch[1].trim();
+                word = textToParse.substring(0, transMatch.index).trim();
+            }
+
+            const mMatch = word.match(/\s+(M|Mastered)$/i);
+            if (mMatch) {
+                srsLevel = 'M';
+                word = word.substring(0, mMatch.index).trim();
+            } else {
+                const lvlMatch = word.match(/\s+lvl\s*"?(\d+)"?\s+(.+)$/i);
+                if (lvlMatch) {
+                    srsLevel = parseInt(lvlMatch[1], 10);
+                    const dateStr = lvlMatch[2].trim();
+                    const dateParts = dateStr.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+                    if (dateParts) {
+                        let [_, dd, mm, yy] = dateParts;
+                        if (yy.length === 2) yy = "20" + yy;
+                        const parsedDate = new Date(`${yy}-${mm}-${dd}T12:00:00Z`).getTime();
+                        if (!isNaN(parsedDate)) lastReviewedAt = parsedDate;
+                    }
+                    word = word.substring(0, lvlMatch.index).trim();
+                }
+            }
+
+            word = word.toLowerCase();
+            if (!translation) {
+                translation = '⏳ traduzione...';
+                wordsNeedingTranslation.push({ word, isKnown: true });
+            }
+            itemsToImportKnown.push({ word, translation, srsLevel, lastReviewedAt });
+
+        } else {
+            let textToParse = item.startsWith('-') ? item.substring(1).trim() : item.trim();
+            let word = textToParse;
+            let translation = '';
+            let count = 0;
+
+            const countMatch = textToParse.match(/\)\s*(\d+)$/);
+            if (countMatch) {
+                count = parseInt(countMatch[1], 10);
+                textToParse = textToParse.substring(0, countMatch.index + 1).trim();
+            } else {
+                const altCountMatch = textToParse.match(/\]\s*(\d+)$/);
+                if (altCountMatch) {
+                    count = parseInt(altCountMatch[1], 10);
+                    textToParse = textToParse.substring(0, altCountMatch.index + 1).trim();
+                }
+            }
+
+            const transMatch = textToParse.match(/[\(\[](.*?)[\)\]]$/);
+            if (transMatch) {
+                translation = transMatch[1].trim();
+                word = textToParse.substring(0, transMatch.index).trim();
+            }
+
+            word = word.toLowerCase();
+            translation = translation.toLowerCase();
+            itemsToImportVocab.push({ word, translation, count, idx });
+            
+            if (!translation) {
+                wordsNeedingTranslation.push({ word, isKnown: false });
+            }
+        }
+    });
+
+    if (itemsToImportKnown.length > 0) {
+        handleSetKnownWords(prev => {
+            const next = { ...prev };
+            itemsToImportKnown.forEach(({word, translation, srsLevel, lastReviewedAt}) => {
+                const trans = translation || '⏳ traduzione...';
+                const key = createCompositeKey(word, trans);
+                if (key) next[key] = { word, translation: trans, addedAt: Date.now(), srsLevel, lastReviewedAt };
+            });
+            return next;
+        });
+        handleSetVocabulary(prev => {
+            const next = { ...prev };
+            itemsToImportKnown.forEach(({word, translation}) => {
+                const key = createCompositeKey(word, translation);
+                delete next[key];
+            });
+            return next;
+        });
+    }
+
+    if (itemsToImportVocab.length > 0) {
+        handleSetVocabulary(prev => {
+          const next = { ...prev };
+          itemsToImportVocab.forEach(({ word, translation, count, idx }) => {
+            const trans = translation || '⏳ traduzione...';
+            const key = createCompositeKey(word, trans);
+            if (!next[key]) {
+              next[key] = { word, translation: trans, count, lastReviewed: 0, needsDisambiguation: false, addedAt: Date.now() - idx };
+            } else if (translation !== '⏳ traduzione...') {
+              next[key].translation = translation;
+              next[key].count = count;
+              next[key].needsDisambiguation = false;
+            }
+          });
+          return next;
+        });
+        handleSetKnownWords(prev => {
+            const next = { ...prev };
+            itemsToImportVocab.forEach(({ word, translation }) => { 
+                const key = createCompositeKey(word, translation || '⏳ traduzione...');
+                delete next[key]; 
+            });
+            return next;
+        });
+    }
+
+    setManualVocabInput('');
+    setImportSuccess(true);
+    setTimeout(() => setImportSuccess(false), 2000);
+
+    if (wordsNeedingTranslation.length > 0) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+        const justWords = wordsNeedingTranslation.map(w => w.word);
+        const payload = {
+          contents: [{ 
+            parts: [{ 
+              text: `Devi analizzare una lista di vocaboli inglesi fuori contesto. Per ogni vocabolo:
+              1. Fornisci la traduzione più comune in italiano (max 3 parole).
+              2. Valuta se la parola è **MOLTO ambigua**. Se lo è, imposta "is_ambiguous" a true e fornisci una breve lista di traduzioni alternative in "options" indicando sia il significato come sostantivo sia come verbo. Se non è ambigua, "is_ambiguous" deve essere false e "options" vuoto.
+              Ecco i termini: ${JSON.stringify(justWords)}` 
+            }] 
+          }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: { word: { type: "STRING" }, translation: { type: "STRING" }, is_ambiguous: { type: "BOOLEAN" }, options: { type: "ARRAY", items: { type: "STRING" } } },
+                required: ["word", "translation", "is_ambiguous"]
+              }
+            }
+          }
+        };
+
+        const data = await fetchWithBackoff(url, payload);
+        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
+        const translationsArray = JSON.parse(rawText);
+
+        translationsArray.forEach(item => {
+             const targetInfo = wordsNeedingTranslation.find(w => w.word === item.word);
+             const isKnown = targetInfo ? targetInfo.isKnown : false;
+             
+             const oldTrans = '⏳ traduzione...';
+             const oldKey = createCompositeKey(item.word, oldTrans);
+             
+             const processUpdate = (prev) => {
+                 const next = { ...prev };
+                 const oldData = next[oldKey];
+                 if (!oldData) return next;
+                 
+                 delete next[oldKey];
+                 
+                 if (item.is_ambiguous && item.options && item.options.length > 1) {
+                     const ambigTrans = '⚠️ significato ambiguo';
+                     const newKey = createCompositeKey(item.word, ambigTrans);
+                     next[newKey] = { ...oldData, translation: '⚠️ Significato ambiguo', needsDisambiguation: true, options: item.options };
+                 } else {
+                     const newKey = createCompositeKey(item.word, item.translation);
+                     next[newKey] = { ...oldData, translation: item.translation };
+                 }
+                 return next;
+             };
+
+             if (isKnown) {
+                 handleSetKnownWords(processUpdate);
+             } else {
+                 handleSetVocabulary(processUpdate);
+             }
+        });
+
+      } catch (err) {}
+    }
+  };
+
+  const startFlashcards = () => {
+      const due = getDueCards();
+      setFlashcardQueue(due.sort(() => Math.random() - 0.5));
+      setShowCardBack(false);
+      setView('flashcards');
+  };
+
+  const handleFlashcardAnswer = (isCorrect, isMastered = false) => {
+      const currentKey = flashcardQueue[0];
+      const cardData = knownWords[currentKey];
+
+      handleSetKnownWords(prev => {
+          const next = {...prev};
+          if (!next[currentKey]) return next;
+
+          let newLevel = cardData.srsLevel;
+          if (isMastered) {
+              newLevel = 'M';
+          } else if (isCorrect) {
+              if (newLevel !== 'M') {
+                  newLevel = (newLevel || 1) + 1;
+                  if (newLevel > 5) newLevel = 'M';
+              }
+          } else {
+              newLevel = 1; 
+          }
+
+          next[currentKey] = {
+              ...cardData,
+              srsLevel: newLevel,
+              lastReviewedAt: Date.now()
+          };
+          return next;
+      });
+
+      setShowCardBack(false);
+      setFlashcardQueue(q => q.slice(1));
+  };
+
+
+  const handleExampleClick = async (key, isKnownList = false) => {
+    if (window.getSelection().toString().trim().length > 0) return;
+
+    const list = isKnownList ? knownWords : vocabulary;
+    const currentExample = list[key]?.example;
+    if (!currentExample) return;
+
+    const currentState = exampleTranslationState[key] || {};
+
+    if (currentState.text) {
+       setExampleTranslationState(prev => ({ ...prev, [key]: { ...currentState, show: !currentState.show } }));
+       return;
+    }
+
+    setExampleTranslationState(prev => ({ ...prev, [key]: { ...currentState, show: true, isTranslating: true } }));
+
+    try {
+       const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+       const payload = {
+         contents: [{ parts: [{ text: `Traduci in italiano in modo naturale: "${currentExample}". Fornisci SOLO la traduzione.` }] }],
+         generationConfig: { responseMimeType: "text/plain" }
+       };
+       const data = await fetchWithBackoff(url, payload);
+       const translatedText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+
+       setExampleTranslationState(prev => ({ ...prev, [key]: { show: true, isTranslating: false, text: translatedText } }));
+    } catch (err) {
+       setExampleTranslationState(prev => ({ ...prev, [key]: { show: true, isTranslating: false, text: "Errore di traduzione." } }));
+    }
+  };
+
+  useEffect(() => {
+    if (Object.keys(vocabulary).length === 0) return;
+    const todayMidnight = new Date().setHours(0, 0, 0, 0);
+    
+    setActiveBatch(prevKeys => {
+      const validPrev = prevKeys.filter(k => {
+         const data = vocabulary[k];
+         if (!data) return false;
+         const isEligible = data.count === 0 || new Date(data.lastReviewed || 0).setHours(0, 0, 0, 0) < todayMidnight;
+         return data.count < 10 && isEligible && !data.needsDisambiguation;
+      });
+      
+      if (validPrev.length === 0) {
+        const eligible = Object.keys(vocabulary).filter(k => {
+           const d = vocabulary[k];
+           return d.count < 10 && (d.count === 0 || new Date(d.lastReviewed || 0).setHours(0, 0, 0, 0) < todayMidnight) && !d.needsDisambiguation;
+        });
+        if (eligible.length > 0) return eligible.sort(() => 0.5 - Math.random()).slice(0, 10);
+      }
+      return validPrev;
+    });
+  }, [vocabulary]);
+
+  const refreshBatch = () => {
+     const todayMidnight = new Date().setHours(0, 0, 0, 0);
+     const eligible = Object.keys(vocabulary).filter(k => {
+         const d = vocabulary[k];
+         return d.count < 10 && (d.count === 0 || new Date(d.lastReviewed || 0).setHours(0, 0, 0, 0) < todayMidnight) && !d.needsDisambiguation;
+     });
+     setActiveBatch(eligible.sort(() => 0.5 - Math.random()).slice(0, 10));
+  };
+
+  const openDisambiguation = (key, listType = 'vocab') => {
+      setDisambiguationList(listType);
+      const list = listType === 'known' ? knownWords : vocabulary;
+      setDisambiguationKey(key);
+      setDisambiguationOptions(list[key]?.options || []);
+      setSelectedDisambiguation(null);
+  };
+
+  const confirmDisambiguation = () => {
+      if (!selectedDisambiguation || !disambiguationKey) return;
+      
+      const updateFn = prev => {
+          const next = { ...prev };
+          const oldData = next[disambiguationKey];
+          if (!oldData) return next;
+          
+          delete next[disambiguationKey];
+          const newKey = createCompositeKey(oldData.word, selectedDisambiguation);
+          
+          next[newKey] = { 
+              ...oldData, 
+              translation: selectedDisambiguation, 
+              needsDisambiguation: false, 
+              options: null 
+          };
+          return next;
+      };
+
+      if (disambiguationList === 'known') {
+          handleSetKnownWords(updateFn);
+      } else {
+          handleSetVocabulary(updateFn);
+      }
+      setDisambiguationKey(null);
+  };
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, liveTranscript, isLoading, lastCorrection]);
+
+  useEffect(() => {
+      lessonEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [lessonMessages, isLessonLoading]);
+
+  useEffect(() => {
+    const handleSelectionChange = () => {
+      if (selectionTimeoutRef.current) clearTimeout(selectionTimeoutRef.current);
+      
+      selectionTimeoutRef.current = setTimeout(async () => {
+        const selection = window.getSelection();
+        const text = selection.toString().trim();
+        
+        if (text.length > 0 && text.length < 80) {
+          const bubbleNode = selection.anchorNode?.parentElement?.closest('.chat-bubble-text');
+          
+          if (bubbleNode) {
+            if (text !== lastSelectedTextRef.current) {
+              lastSelectedTextRef.current = text;
+              setSelectedText(text);
+              setQuickTranslation('');
+              setIsTranslatingSelection(true);
+              
+              const contextText = bubbleNode.textContent;
+              
+              try {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+                const payload = {
+                  contents: [{ parts: [{ text: `L'espressione da tradurre è: "${text}".\nSi trova in questa frase/contesto: "${contextText}".\nTraduci l'espressione in italiano in modo conciso e diretto (max 3-4 parole). Restituisci SOLO la traduzione.` }] }],
+                  generationConfig: { responseMimeType: "text/plain" }
+                };
+                const data = await fetchWithBackoff(url, payload);
+                const translation = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+                if (translation) setQuickTranslation(translation);
+              } catch (err) {
+                setQuickTranslation('Errore traduzione');
+              } finally {
+                setIsTranslatingSelection(false);
+              }
+            }
+            return;
+          }
+        }
+        
+        if (!isExtractingVocabRef.current) {
+           lastSelectedTextRef.current = '';
+           setSelectedText('');
+           setQuickTranslation('');
+        }
+      }, 400); 
+    };
+
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', handleSelectionChange);
+      if (selectionTimeoutRef.current) clearTimeout(selectionTimeoutRef.current);
+    };
+  }, []);
+
+  const fetchWithBackoff = async (url, payload, retries = 3, signal = null) => {
+    const delays = [1000, 2000, 4000];
+    for (let i = 0; i < retries; i++) {
+      try {
+        const options = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+        if (signal) options.signal = signal;
+        
+        const response = await fetch(url, options);
+        if (!response.ok) {
+          const errText = await response.text();
+          throw new Error(`HTTP ${response.status}: ${errText}`);
+        }
+        return await response.json();
+      } catch (error) {
+        if (error.name === 'AbortError') throw error; // Re-throw AbortError immediately without retrying
+        if (i === retries - 1) throw error;
+        await new Promise(res => setTimeout(res, delays[i]));
+      }
+    }
+  };
+
+  const handleGenerateExample = async (key, isKnownList = false) => {
+    const list = isKnownList ? knownWords : vocabulary;
+    const data = list[key];
+    if (!data || data.needsDisambiguation) return; 
+
+    setGeneratingExamples(prev => ({ ...prev, [key]: true }));
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+      const payload = {
+        contents: [{ parts: [{ text: `Analizza la parola in inglese "${data.word}" (traduzione italiana di contesto: "${data.translation || ''}"). Fai due cose:\n1. Fornisci la sua trascrizione fonetica IPA (es. /wɜːd/).\n2. Crea una SINGOLA e BREVE frase in inglese (massimo 10 parole) che usi la parola col significato esatto della traduzione. Se la traduzione indica un oggetto/sostantivo, usala come sostantivo. Se indica un'azione, usala come verbo.` }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: { phonetics: { type: "STRING" }, example: { type: "STRING" } },
+            required: ["phonetics", "example"]
+          }
+        }
+      };
+      const res = await fetchWithBackoff(url, payload);
+      const rawText = res.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+      const parsed = JSON.parse(rawText);
+
+      if (parsed.example) {
+        const exampleText = parsed.example.trim().replace(/^["']|["']$/g, '');
+        const phoneticsText = parsed.phonetics || '';
+        
+        if (isKnownList) {
+          handleSetKnownWords(prev => ({ ...prev, [key]: { ...prev[key], example: exampleText, phonetics: phoneticsText } }));
+        } else {
+          handleSetVocabulary(prev => ({ ...prev, [key]: { ...prev[key], example: exampleText, phonetics: phoneticsText } }));
+        }
+      }
+    } catch (err) {} finally {
+      setGeneratingExamples(prev => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const unlockAudio = () => {
+    if (audioRef.current && !isPlayingRef.current) {
+        audioRef.current.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+        audioRef.current.play().catch(() => {});
+    }
+  };
+
+  const playNextAudio = () => {
+    if (audioQueueRef.current.length === 0) {
+        isPlayingRef.current = false;
+        setIsAiSpeaking(false);
+        return;
+    }
+    
+    isPlayingRef.current = true;
+    const audioUrl = audioQueueRef.current.shift();
+    
+    if (audioRef.current) {
+        audioRef.current.src = audioUrl;
+        audioRef.current.onended = () => { URL.revokeObjectURL(audioUrl); playNextAudio(); };
+        audioRef.current.onerror = () => { URL.revokeObjectURL(audioUrl); playNextAudio(); };
+        
+        const playPromise = audioRef.current.play();
+        if (playPromise !== undefined) playPromise.catch(e => { playNextAudio(); });
+    }
+  };
+
+  const speakTextWithGemini = async (text, voiceName, isSlow = false) => {
+    if (!audioEnabled) return;
+    
+    // Abort previous TTS requests to avoid overlapping
+    if (audioAbortControllerRef.current) {
+        audioAbortControllerRef.current.abort();
+    }
+    audioAbortControllerRef.current = new AbortController();
+    const signal = audioAbortControllerRef.current.signal;
+    
+    currentAudioSessionRef.current += 1;
+    const session = currentAudioSessionRef.current;
+
+    audioQueueRef.current = [];
+    isPlayingRef.current = false;
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current.onended = null; }
+
+    setIsAiSpeaking(true);
+
+    let chunks = [text];
+    if (!isSlow && text.length > 250) chunks = text.match(/[^.!?]+[.!?]+["'\s]*|.+/g) || [text];
+    chunks = chunks.map(c => c.trim()).filter(c => c.length > 0);
+
+    if (chunks.length === 0) { setIsAiSpeaking(false); return; }
+
+    const fetchAudioChunk = async (textChunk) => {
+      const promptText = isSlow ? `Say very slowly and clearly: ${textChunk}` : textChunk;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+      const payload = {
+        contents: [{ parts: [{ text: promptText }] }],
+        generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } }
+      };
+      
+      const data = await fetchWithBackoff(url, payload, 2, signal);
+      const inlineData = data.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      
+      if (inlineData) {
+        const base64Data = inlineData.data;
+        const sampleRate = parseInt((inlineData.mimeType.match(/rate=(\d+)/) || [])[1] || 24000, 10);
+        const binaryString = window.atob(base64Data);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
+        const pcmData = new Int16Array(bytes.buffer);
+        const wavBlob = pcmToWav(pcmData, sampleRate);
+        return URL.createObjectURL(wavBlob);
+      }
+      return null;
+    };
+
+    try {
+        const firstUrl = await fetchAudioChunk(chunks[0]);
+        if (session !== currentAudioSessionRef.current) return;
+        if (firstUrl) { audioQueueRef.current.push(firstUrl); playNextAudio(); }
+    } catch(e) { 
+        if (e.name !== 'AbortError') setIsAiSpeaking(false); 
+    }
+
+    for (let i = 1; i < chunks.length; i++) {
+        try {
+            const url = await fetchAudioChunk(chunks[i]);
+            if (session !== currentAudioSessionRef.current) return; 
+            if (url) {
+                audioQueueRef.current.push(url);
+                if (!isPlayingRef.current) playNextAudio();
+            }
+        } catch(e) {
+             // AbortError is expected if user triggers a new audio or stops it, ignore silently
+        }
+    }
+  };
+
+  const handleSmartAddVocab = async (rawSelection) => {
+    setIsExtractingVocab(true);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+      const payload = {
+        contents: [{ parts: [{ text: `Estrai il LEMMA (forma base) in inglese di questa espressione: "${rawSelection}". Restituisci SOLO il lemma in minuscolo, senza punteggiatura o commenti.` }] }],
+        generationConfig: { responseMimeType: "text/plain" }
+      };
+      const data = await fetchWithBackoff(url, payload);
+      const baseForm = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim().toLowerCase().replace(/[.,!?";:()]/g, '');
+      
+      if (baseForm) {
+        const translation = quickTranslation || '';
+        const newKey = createCompositeKey(baseForm, translation);
+        
+        handleSetVocabulary(prev => ({ 
+          ...prev, 
+          [newKey]: { 
+            word: baseForm,
+            translation: translation,
+            count: prev[newKey]?.count || 0, 
+            lastReviewed: prev[newKey]?.lastReviewed || 0, 
+            needsDisambiguation: false, 
+            addedAt: prev[newKey]?.addedAt || Date.now(),
+            example: prev[newKey]?.example 
+          } 
+        }));
+        handleSetKnownWords(prev => { const n = {...prev}; delete n[newKey]; return n; });
+      }
+    } catch (err) {
+      const word = rawSelection.toLowerCase();
+      const translation = quickTranslation || '';
+      const newKey = createCompositeKey(word, translation);
+      handleSetVocabulary(prev => ({ 
+        ...prev, 
+        [newKey]: { word, translation, count: prev[newKey]?.count || 0, lastReviewed: prev[newKey]?.lastReviewed || 0, needsDisambiguation: false, addedAt: prev[newKey]?.addedAt || Date.now(), example: prev[newKey]?.example } 
+      }));
+      handleSetKnownWords(prev => { const n = {...prev}; delete n[newKey]; return n; });
+    } finally {
+      setIsExtractingVocab(false);
+      window.getSelection().removeAllRanges();
+      lastSelectedTextRef.current = '';
+      setSelectedText('');
+    }
+  };
+
+  const handleBubbleClick = async (index) => {
+    if (window.getSelection().toString().trim().length > 0) return;
+
+    const msg = messages[index];
+    if (msg.isTranslating) return;
+    if (msg.translation) {
+      setMessages(prev => prev.map((m, i) => i === index ? { ...m, showTranslation: !m.showTranslation } : m));
+      return;
+    }
+    
+    setMessages(prev => prev.map((m, i) => i === index ? { ...m, isTranslating: true, showTranslation: true } : m));
+    
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+      const payload = {
+        contents: [{ parts: [{ text: `Traduci in italiano: "${msg.text}". \nREGOLA: Fornisci SOLO la traduzione diretta e naturale. Aggiungi una brevissima nota a capo (es. "Nota: ...") ESCLUSIVAMENTE se la frase contiene espressioni idiomatiche, phrasal verbs o termini tecnici specifici che richiedono una contestualizzazione per essere compresi appieno.` }] }],
+        generationConfig: { responseMimeType: "text/plain" }
+      };
+      const data = await fetchWithBackoff(url, payload);
+      const translatedText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      setMessages(prev => prev.map((m, i) => i === index ? { ...m, isTranslating: false, translation: translatedText } : m));
+    } catch (err) {
+      setMessages(prev => prev.map((m, i) => i === index ? { ...m, isTranslating: false, translation: "Errore di traduzione." } : m));
+    }
+  };
+
+  // --- FUNZIONI CHAT ROLEPLAY ---
+  const fetchAIResponse = async (userText) => {
+    if (!userText.trim()) return;
+    
+    setIsLoading(true);
+    transcriptRef.current = ''; 
+    setLiveTranscript('');
+    setLastCorrection(null);
+    setShowExplanation(false);
+    setTextInput('');
+    
+    const wasVoiceInput = inputSourceRef.current === 'voice';
+    // Reset to typing for the next input, unless STT triggers again
+    inputSourceRef.current = 'typing';
+
+    const newMessages = [...messages, { role: 'user', text: userText, highlights: [] }];
+    setMessages(newMessages);
+
+    const userTurnCount = newMessages.filter(m => m.role === 'user').length;
+    const recentUserMsgs = newMessages.filter(m => m.role === 'user').slice(-3).map(m => m.text).join(' ');
+    const recentUserWords = Array.from(new Set(recentUserMsgs.toLowerCase().match(/\b[a-z']+\b/g) || []))
+        .filter(w => w.length > 3)
+        .slice(-10)
+        .join(', ');
+
+    const vocabPrompt = (isReviewEnabled && activeBatch.length > 0)
+      ? `\n\n[ATTENZIONE VOCABOLARIO: L'utente deve ripassare i seguenti termini (focus attuale): ${activeBatch.map(k => `"${vocabulary[k].word}" (significato: ${vocabulary[k].translation})`).join(', ')}. Inserisci in modo estremamente naturale 1-2 di questi termini nel tuo discorso, solo se coerenti con l'argomento. Compila 'used_vocabulary' indicando cosa hai usato.]` 
+      : "";
+
+    const topicPrompt = selectedTopic !== 'Chat libera'
+      ? `\n\n[🚨 REGOLA SUPREMA: LEZIONE GUIDATA 🚨]
+      Tema: "${selectedTopic}".
+      - L'obiettivo è esplorare questo tema tramite Interactive Coaching o Roleplay. Se l'utente divaga, assecondalo brevemente ma riporta la conversazione verso l'argomento.
+      - Scegli 3-5 vocaboli o espressioni FONDAMENTALI per questo tema.
+      - OBBLIGATORIO: inserisci l'elenco esatto di queste 3-5 parole in 'topic_essential_words' (forma base, minuscolo).
+      - Durante la conversazione, introduci queste parole fondamentali. Quando ne usi una (o se la usa l'utente), aggiungila in 'taught_vocabulary' con la sua traduzione.`
+      : `\n\n[MODALITÀ: CHAT LIBERA]
+      - Segui il flusso dell'utente senza forzature.`;
+
+    let bootPrompt = "";
+    if (userTurnCount === 1 && selectedTopic !== 'Chat libera') {
+        bootPrompt = `\n\n[⚡ INNESCO POST-SALUTO]: È il tuo primo turno di risposta sul tema "${selectedTopic}". Aggancia IMMEDIATAMENTE il contesto iniziando la simulazione/roleplay (es. "Let's get straight to business..."). Usa organicamente 1-2 parole chiave o espressioni idiomatiche strettamente verticali sul topic. Non fare preamboli lunghi.`;
+    }
+
+    let pacingPrompt = "";
+    if (userTurnCount > 0 && userTurnCount % 3 === 0) {
+        pacingPrompt = `\n\n[🔄 CICLO DI INIEZIONE LESSICALE ANTISTAGNAZIONE (Turno ${userTurnCount})]: OBBLIGO ASSOLUTO. Inserisci in modo organico nel tuo discorso un cluster di 2-4 parole NUOVE (livello target) legate al tema. NON riutilizzare le ultime parole usate dall'utente: [${recentUserWords}]. Forza l'espansione del vocabolario! Aggiungile obbligatoriamente all'array 'taught_vocabulary'.`;
+    }
+    
+    const voicePromptAddition = wasVoiceInput
+        ? `\n\n[🚨 ATTENZIONE: INPUT VOCALE 🚨]\nIl testo dell'utente è stato trascritto tramite comando vocale (STT). È SEVERAMENTE VIETATO correggere errori di punteggiatura (es. mancano punti di domanda, virgole, punti, maiuscole errate). Ignora la punteggiatura. Correggi SOLO errori grammaticali, di vocabolario o strutturali della frase.`
+        : "";
+    
+    const grammarTagsList = Object.keys(GRAMMAR_MATRIX).join(", ");
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+      
+      let validApiHistory = [];
+      newMessages.forEach(msg => {
+        const textContent = msg.text || " ";
+        if (validApiHistory.length === 0 && msg.role === 'model') {
+           validApiHistory.push({ role: 'user', parts: [{ text: '[User starts conversation]' }] });
+        }
+        if (validApiHistory.length > 0 && validApiHistory[validApiHistory.length - 1].role === msg.role) {
+           validApiHistory[validApiHistory.length - 1].parts[0].text += `\n\n${textContent}`;
+        } else {
+           validApiHistory.push({ role: msg.role, parts: [{ text: textContent }] });
+        }
+      });
+
+      const payload = {
+        contents: validApiHistory,
+        systemInstruction: {
+          parts: [{ 
+            text: `${tutor.systemPrompt}
+            DIRETTIVE DIDATTICHE ASSOLUTE:
+            1. VIETATO richiedere la produzione di testi lunghi asincroni (es. "scrivi un'email intera e mandamela"). Usa la modalità Interactive Coaching / Roleplay, avanzando step-by-step.
+            2. Risposte BREVI E NATURALI (max 2-3 frasi). Termina SEMPRE con una domanda mirata per far avanzare il dialogo o il roleplay.
+            
+            [🚨 ATTENZIONE CORREZIONE: Devi valutare e correggere ESCLUSIVAMENTE l'ultimissima frase appena digitata dall'utente: "${userText}". NON CORREGGERE MAI I MESSAGGI PRECEDENTI DELLO STORICO! 🚨]
+            3. Se l'ultima frase dell'utente ("${userText}") contiene errori o chiede aiuto in italiano: compila 'correction' con SOLO la traduzione/forma corretta e compila 'explanation' in ITALIANO spiegando l'errore o la regola in modo didattico. SE NESSUN ERRORE NELL'ULTIMA FRASE, LASCIA VUOTI.
+            4. [TASK GRAMMATICA]: Se fai una correzione, verifica se l'errore rientra in una di queste categorie esatte: [${grammarTagsList}]. Se sì, ricopia testualmente il nome esatto della categoria nel campo 'grammar_tag'. Se non rientra, lascialo vuoto.
+            
+            5. Se introduci vocaboli/espressioni chiave in inglese utili per l'utente, inseriscili nell'array 'taught_vocabulary' con la loro traduzione in italiano.
+            ${voicePromptAddition}
+            ${vocabPrompt}
+            ${topicPrompt}
+            ${bootPrompt}
+            ${pacingPrompt}`
+          }]
+        },
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              reply: { type: "STRING" },
+              correction: { type: "STRING", description: "Forma corretta dell'ULTIMA frase (lascia vuoto se nessuna)" },
+              explanation: { type: "STRING", description: "Spiegazione in italiano (lascia vuoto se nessuna)" },
+              grammar_tag: { type: "STRING", description: "Copia ESATTAMENTE il nome della regola dalla lista fornita (lascia vuoto se nessuna corrispondenza)" },
+              topic_essential_words: { type: "ARRAY", items: { type: "STRING" } },
+              used_vocabulary: { type: "ARRAY", items: { type: "OBJECT", properties: { base: { type: "STRING" }, exact_match: { type: "STRING" } }, required: ["base", "exact_match"] } },
+              taught_vocabulary: { type: "ARRAY", items: { type: "OBJECT", properties: { term: { type: "STRING" }, translation: { type: "STRING" } }, required: ["term", "translation"] } }
+            },
+            required: ["reply", "correction", "explanation", "grammar_tag", "used_vocabulary"]
+          }
+        }
+      };
+
+      const data = await fetchWithBackoff(url, payload);
+      let rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+      rawText = rawText.replace(/^```(json)?\n?/i, '').replace(/\n?```$/i, '').trim();
+      const parsed = JSON.parse(rawText);
+      
+      if (parsed.reply) {
+        let highlightMatches = [];
+        if (parsed.used_vocabulary?.length > 0) {
+          const newlyCompleted = [];
+          handleSetVocabulary(prev => {
+            const next = { ...prev };
+            parsed.used_vocabulary.forEach(v => {
+              if (v.base) {
+                  const matchingKeys = Object.keys(next).filter(k => next[k].word === v.base);
+                  if (matchingKeys.length > 0) {
+                      const keyToUpdate = matchingKeys.find(k => activeBatch.includes(k)) || matchingKeys[0];
+                      next[keyToUpdate] = { ...next[keyToUpdate], count: next[keyToUpdate].count + 1, lastReviewed: Date.now() };
+                      if (v.exact_match) highlightMatches.push(v.exact_match);
+                      if (next[keyToUpdate].count >= 10 && !reviewQueue.includes(keyToUpdate)) newlyCompleted.push(keyToUpdate);
+                  }
+              }
+            });
+            if (newlyCompleted.length > 0) setReviewQueue(prevQ => [...prevQ, ...newlyCompleted]);
+            return next;
+          });
+        }
+
+        setMessages(prev => [...prev, { role: 'model', text: parsed.reply, highlights: highlightMatches, translation: null, showTranslation: false }]);
+        
+        if (parsed.correction && parsed.correction.trim() && parsed.correction !== "null") {
+          setLastCorrection({ 
+            correction: parsed.correction, 
+            explanation: parsed.explanation,
+            grammarTag: parsed.grammar_tag 
+          });
+        }
+        
+        if (parsed.topic_essential_words && parsed.topic_essential_words.length > 0) {
+            setTopicTargets(parsed.topic_essential_words.map(w => w.toLowerCase()));
+        }
+
+        if (parsed.taught_vocabulary && parsed.taught_vocabulary.length > 0) {
+          setSessionVocabulary(prev => {
+              const next = { ...prev };
+              parsed.taught_vocabulary.forEach(v => {
+                  const word = v.term.toLowerCase();
+                  const trans = v.translation.toLowerCase();
+                  const key = createCompositeKey(word, trans);
+                  
+                  if (!next[key] && !vocabRef.current[key] && !knownRef.current[key]) {
+                      next[key] = { word, translation: v.translation, key };
+                  }
+              });
+              return next;
+          });
+        }
+        
+        speakTextWithGemini(parsed.reply, tutor.voice);
+      }
+    } catch (err) {
+      setMessages(prev => [...prev, { role: 'model', text: "Errore di connessione. L'Intelligenza Artificiale ha avuto un singhiozzo, riprova.", highlights: [] }]);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  fetchAIResponseRef.current = fetchAIResponse;
+
+  // --- FUNZIONI CHAT LEZIONI/GRAMMATICA/FONETICA ---
+  const startLesson = (category, title, type) => {
+    setActiveLesson({ category, title, type });
+    setLessonMessages([]);
+    setView('lesson_session');
+    setTextInput('');
+    setShowKeyboard(true);
+    fetchLessonResponse('', 'init', { category, title, type });
+  };
+
+  const fetchLessonResponse = async (userText = '', actionType = 'normal', lessonObj = activeLesson) => {
+    setIsLessonLoading(true);
+    
+    let newMsgs = [...lessonMessages];
+    if (userText) {
+        newMsgs.push({ role: 'user', text: userText });
+        setLessonMessages(newMsgs);
+        setTextInput('');
+    } else if (actionType === 'hint') {
+        newMsgs.push({ role: 'user', text: "💡 Dammi un'idea, forniscimi una frase in italiano da tradurre che usa questa regola." });
+        setLessonMessages(newMsgs);
+    }
+
+    let systemPrompt = "";
+
+    if (lessonObj.category === 'grammar') {
+        if (lessonObj.type === 'study') {
+            systemPrompt = `Sei un esperto insegnante di inglese. Tieni una lezione chiara ed esaustiva sulla regola grammaticale: "${lessonObj.title}". 
+            Struttura la spiegazione con paragrafi, elenchi puntati ed evidenzia con il grassetto (racchiudendo il testo tra doppi asterischi, es. **così**) le parti importanti. 
+            Fornisci almeno 3-4 esempi chiari in inglese con la relativa traduzione in italiano.
+            Non fare domande all'utente, limitati a erogare il materiale di studio in modo eccellente.`;
+        } else if (lessonObj.type === 'review') {
+             if (actionType === 'init') {
+                 systemPrompt = `Sei un esperto tutor di inglese. L'utente vuole fare pratica con la regola: "${lessonObj.title}". 
+                 Saluta calorosamente, fornisci 2 esempi veloci e chiari della regola in inglese e chiedi all'utente di provare a scrivere una frase a sua scelta applicando questa regola. Sii conciso.`;
+             } else if (actionType === 'hint') {
+                 systemPrompt = `L'utente sta facendo pratica con la regola "${lessonObj.title}" ma ha bisogno di un suggerimento. Fornisci UNA singola e breve frase in italiano che richiede l'uso esatto di questa regola per essere tradotta, e sfidalo a tradurla in inglese. (Es. "Prova a tradurre questa frase: ...")`;
+             } else {
+                 systemPrompt = `L'utente sta facendo pratica con la regola "${lessonObj.title}". Ha scritto questa frase per testarsi: "${userText}".
+                 Valuta la sua frase:
+                 - Se è corretta: complimentati, spiega brevemente perché l'uso della regola è corretto qui, e chiedigli di scriverne un'altra (magari variando il contesto).
+                 - Se è sbagliata: fornisci la forma corretta, spiega l'errore in italiano in modo chiaro ed empatico, concentrandoti sulla regola in questione, e chiedigli di riprovare.
+                 Usa il grassetto (**testo**) per evidenziare i concetti chiave.`;
+             }
+        }
+    } else if (lessonObj.category === 'phonetics') {
+        systemPrompt = `Sei un esperto di fonetica inglese (IPA). Tieni una mini-lezione sul suono fonetico: "${lessonObj.title}".
+        1. Descrivi chiaramente come posizionare bocca, labbra e lingua.
+        2. Se esiste un suono simile in italiano, fai il paragone; altrimenti, spiega le differenze.
+        3. Fornisci 5 parole inglesi di uso comune che contengono questo suono, includendo per ognuna la trascrizione IPA completa e la traduzione in italiano.
+        Usa il grassetto (**testo**) per enfatizzare i suoni e le parole.`;
+    }
+
+    try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+        
+        let validApiHistory = [];
+        if (actionType !== 'init' && actionType !== 'study') {
+            newMsgs.forEach(msg => {
+                const textContent = msg.text || " ";
+                if (validApiHistory.length > 0 && validApiHistory[validApiHistory.length - 1].role === msg.role) {
+                   validApiHistory[validApiHistory.length - 1].parts[0].text += `\n\n${textContent}`;
+                } else {
+                   validApiHistory.push({ role: msg.role, parts: [{ text: textContent }] });
+                }
+            });
+        }
+
+        const payload = {
+            contents: validApiHistory.length > 0 ? validApiHistory : [{ role: 'user', parts: [{ text: 'Inizia la lezione.' }] }],
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            generationConfig: { responseMimeType: "text/plain" }
+        };
+
+        const data = await fetchWithBackoff(url, payload);
+        const replyText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "Errore nella generazione.";
+        
+        setLessonMessages(prev => [...prev, { role: 'model', text: replyText }]);
+    } catch (err) {
+        setLessonMessages(prev => [...prev, { role: 'model', text: "Scusa, c'è stato un problema di connessione. Riprova." }]);
+    } finally {
+        setIsLessonLoading(false);
+    }
+  };
+
+  const renderLessonText = (text) => {
+    if (!text) return null;
+    const parts = text.split(/(\*\*.*?\*\*)/g);
+    return parts.map((part, i) => {
+        if (part.startsWith('**') && part.endsWith('**')) {
+            return <strong key={i} className="text-white font-bold">{part.slice(2, -2)}</strong>;
+        }
+        return <span key={i}>{part}</span>;
+    });
+  };
+
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition) {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = true; 
+      recognition.interimResults = true;
+      recognition.lang = micLang; 
+      
+      recognition.onresult = (event) => {
+        let text = '';
+        for (let i = 0; i < event.results.length; ++i) text += event.results[i][0].transcript;
+        transcriptRef.current = text;
+        setLiveTranscript(text);
+        inputSourceRef.current = 'voice'; // Mark as voice input
+
+        if (speechTimeoutRef.current) clearTimeout(speechTimeoutRef.current);
+        
+        speechTimeoutRef.current = setTimeout(() => {
+            if (recognitionRef.current && transcriptRef.current.trim() !== '') {
+                try { recognitionRef.current.stop(); } catch(e) {}
+            }
+        }, 2500);
+      };
+      
+      recognition.onerror = (event) => {
+        setIsListening(false);
+        if (speechTimeoutRef.current) clearTimeout(speechTimeoutRef.current);
+        if (event.error === 'not-allowed') {
+            setShowKeyboard(true);
+            setAutoMicMode(false);
+        }
+      };
+      
+      recognition.onend = () => {
+        setIsListening(false);
+        if (speechTimeoutRef.current) clearTimeout(speechTimeoutRef.current);
+        const finalText = transcriptRef.current;
+        if (finalText.trim() !== '') {
+          setTextInput(finalText);
+          inputSourceRef.current = 'voice'; // Mark as voice input
+          setShowKeyboard(true); 
+          setAutoMicMode(false);
+        }
+      };
+      recognitionRef.current = recognition;
+    } else {
+        setShowKeyboard(true);
+    }
+  }, [micLang]);
+
+  const toggleMicrophone = async () => {
+    unlockAudio();
+    if (!recognitionRef.current) return setShowKeyboard(true);
+    if (isListening || autoMicMode) {
+        setAutoMicMode(false);
+        setIsListening(false);
+        if (speechTimeoutRef.current) clearTimeout(speechTimeoutRef.current);
+        try { recognitionRef.current.stop(); } catch(e){}
+    } else {
+        transcriptRef.current = ''; setLiveTranscript('');
+        setAutoMicMode(true);
+        if (speechTimeoutRef.current) clearTimeout(speechTimeoutRef.current);
+        try { await navigator.mediaDevices.getUserMedia({ audio: true }); recognitionRef.current.start(); setIsListening(true); } 
+        catch (err) { setShowKeyboard(true); setAutoMicMode(false); }
+    }
+  };
+
+  const startCall = (selectedTutor) => {
+    unlockAudio(); 
+    setTutor(selectedTutor);
+    setAutoMicMode(false);
+    setSessionVocabulary({});
+    setTopicTargets([]); 
+    setView('call');
+    setMessages([{ role: 'model', text: selectedTutor.greeting, highlights: [] }]);
+    setLastCorrection(null);
+    setShowExplanation(false);
+    setShowKeyboard(false);
+    setTimeout(() => speakTextWithGemini(selectedTutor.greeting, selectedTutor.voice), 500);
+  };
+
+  const cleanupCall = () => {
+    setAutoMicMode(false);
+    currentAudioSessionRef.current += 1; // invalidate any pending speech
+    if (audioAbortControllerRef.current) {
+        audioAbortControllerRef.current.abort(); // Cancel any pending network requests
+    }
+    audioQueueRef.current = [];
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current.currentTime = 0; audioRef.current.src = ''; }
+    transcriptRef.current = ''; 
+    if (speechTimeoutRef.current) clearTimeout(speechTimeoutRef.current);
+    try { if (isListening) recognitionRef.current?.stop(); } catch (e) {}
+    setIsListening(false); setIsAiSpeaking(false);
+  };
+
+  const handleEndCall = () => {
+    cleanupCall();
+    if (Object.keys(sessionVocabulary).length > 0) {
+       const initialChoices = {};
+       Object.keys(sessionVocabulary).forEach(k => initialChoices[k] = 'study');
+       setSummaryChoices(initialChoices);
+       setView('lesson_summary');
+    } else {
+       triggerBackupDownload(vocabulary, knownWords);
+       setView('home');
+    }
+  };
+
+  const saveSummaryAndExit = () => {
+    const newVocab = { ...vocabulary };
+    const newKnown = { ...knownWords };
+    
+    Object.values(sessionVocabulary).forEach(item => {
+        const choice = summaryChoices[item.key];
+        if (choice === 'study') {
+            newVocab[item.key] = { word: item.word, count: 0, lastReviewed: 0, translation: item.translation, needsDisambiguation: false, addedAt: Date.now() };
+            delete newKnown[item.key]; 
+        } else if (choice === 'known') {
+            newKnown[item.key] = { word: item.word, translation: item.translation, addedAt: Date.now(), srsLevel: 1, lastReviewedAt: Date.now() };
+            delete newVocab[item.key]; 
+        }
+    });
+
+    if (selectedTopic !== 'Chat libera' && topicTargets.length > 0) {
+        const allTargetsSaved = topicTargets.every(targetWord => {
+            return Object.values(newVocab).some(v => v.word === targetWord) || Object.values(newKnown).some(k => k.word === targetWord);
+        });
+        if (allTargetsSaved) {
+            markTopicCompleted(selectedTopic);
+        }
+    }
+    
+    if (Object.keys(newVocab).length > 0) handleSetVocabulary(newVocab);
+    if (Object.keys(newKnown).length > 0) handleSetKnownWords(newKnown);
+    
+    triggerBackupDownload(newVocab, newKnown);
+    
+    setSessionVocabulary({});
+    setView('home');
+  };
+
+  const renderMessageTextWithPhrases = (text, isModel, highlights) => {
+    if (!isModel || !highlights?.length) return text;
+    const escaped = highlights.map(h => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const regex = new RegExp(`\\b(${escaped.join('|')})\\b`, 'gi');
+    return text.split(regex).map((part, idx) => 
+      highlights.some(h => h.toLowerCase() === part.toLowerCase()) 
+        ? <span key={idx} className="bg-amber-400/40 text-amber-50 font-medium border-b border-amber-400 rounded-sm px-0.5 shadow-sm">{part}</span>
+        : <span key={idx}>{part}</span>
+    );
+  };
+
+  // --- RENDERING VIEWS ---
+  let appContent;
+
+  if (view === 'lesson_session') {
+      const isReview = activeLesson?.type === 'review';
+      
+      appContent = (
+          <div className="h-screen flex flex-col bg-gradient-to-b from-slate-900 to-slate-700 text-white font-sans overflow-hidden relative">
+            <div className="pt-12 pb-4 px-4 shrink-0 flex items-center gap-3 border-b border-white/5 bg-slate-900/50 backdrop-blur-md z-20">
+                <button onClick={() => { setView(activeLesson?.category === 'grammar' ? 'grammar_path' : 'phonetics_path'); cleanupCall(); }} className="w-10 h-10 rounded-full bg-slate-600 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors shrink-0">
+                    <ArrowLeft className="w-5 h-5 text-slate-300" />
+                </button>
+                <div className="flex-1 min-w-0">
+                    <h1 className="text-lg font-bold tracking-tight text-white truncate">{activeLesson?.title}</h1>
+                    <p className="text-[10px] uppercase font-bold tracking-wider text-slate-400">
+                        {activeLesson?.category === 'grammar' ? (isReview ? 'Pratica Guidata' : 'Lezione di Grammatica') : 'Lezione di Fonetica'}
+                    </p>
+                </div>
+            </div>
+
+            <div className="relative z-10 flex-1 overflow-y-auto px-4 pb-6 pt-6 flex flex-col [&::-webkit-scrollbar]:hidden">
+                <div className="mt-auto space-y-6">
+                    {lessonMessages.map((msg, idx) => (
+                        <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                            <div className={`group relative max-w-[90%] rounded-3xl px-5 py-4 text-[15px] leading-relaxed shadow-lg ${msg.role === 'user' ? 'bg-indigo-600 text-white rounded-br-sm border border-indigo-500/50' : 'bg-slate-600/80 text-slate-200 rounded-bl-sm border border-slate-600/50 whitespace-pre-wrap'}`}>
+                                {msg.role === 'model' ? renderLessonText(msg.text) : msg.text}
+                            </div>
+                        </div>
+                    ))}
+                    
+                    {isLessonLoading && (
+                        <div className="flex flex-col items-start">
+                            <div className="max-w-[85%] rounded-3xl px-5 py-4 bg-slate-600/80 rounded-bl-sm border border-slate-600/50 flex gap-2">
+                                <div className="w-2 h-2 bg-slate-400 rounded-full animate-bounce"></div>
+                                <div className="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
+                                <div className="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: '0.4s' }}></div>
+                            </div>
+                        </div>
+                    )}
+                    <div ref={lessonEndRef} className="h-4" />
+                </div>
+            </div>
+
+            {isReview && !isLessonLoading && (
+                <div className="shrink-0 px-4 pb-6 pt-2 bg-slate-600/90 backdrop-blur-md border-t border-slate-800 flex flex-col gap-3">
+                    <button 
+                        onClick={() => fetchLessonResponse('', 'hint')} 
+                        className="self-center flex items-center gap-1.5 text-xs font-bold text-amber-300 bg-amber-500/10 border border-amber-500/30 px-4 py-1.5 rounded-full hover:bg-amber-500/20 transition-colors cursor-pointer shadow-sm"
+                    >
+                        <Lightbulb className="w-4 h-4" /> Dammi un'idea
+                    </button>
+                    <form onSubmit={(e) => { e.preventDefault(); fetchLessonResponse(textInput, 'normal'); }} className="flex gap-2 w-full">
+                        <input
+                            ref={lessonInputRef}
+                            type="text"
+                            value={textInput}
+                            onChange={(e) => setTextInput(e.target.value)}
+                            placeholder="Scrivi la tua frase qui..."
+                            className="flex-1 bg-slate-900 border border-slate-700 rounded-full py-3 pl-5 pr-4 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-all"
+                        />
+                        <button type="submit" disabled={!textInput.trim() || isLessonLoading} className="w-12 h-12 shrink-0 bg-indigo-600 rounded-full flex items-center justify-center disabled:opacity-50 hover:bg-indigo-500 transition-colors cursor-pointer">
+                            <Send className="w-5 h-5 text-white ml-1" />
+                        </button>
+                    </form>
+                </div>
+            )}
+            
+            {!isReview && !isLessonLoading && (
+                <div className="shrink-0 px-4 pb-6 pt-4 bg-slate-600/90 backdrop-blur-md border-t border-slate-800">
+                     <form onSubmit={(e) => { e.preventDefault(); fetchLessonResponse(textInput, 'normal'); }} className="flex gap-2 w-full">
+                        <input
+                            ref={lessonInputRef}
+                            type="text"
+                            value={textInput}
+                            onChange={(e) => setTextInput(e.target.value)}
+                            placeholder="Hai domande su questa regola?"
+                            className="flex-1 bg-slate-900 border border-slate-700 rounded-full py-3 pl-5 pr-4 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-all"
+                        />
+                        <button type="submit" disabled={!textInput.trim() || isLessonLoading} className="w-12 h-12 shrink-0 bg-slate-600 rounded-full flex items-center justify-center disabled:opacity-50 hover:bg-slate-600 transition-colors cursor-pointer">
+                            <Send className="w-5 h-5 text-slate-400 ml-1" />
+                        </button>
+                    </form>
+                </div>
+            )}
+          </div>
+      );
+
+  } else if (view === 'grammar_path') {
+      appContent = (
+          <div className="min-h-screen bg-gradient-to-br from-slate-950 via-blue-950/20 to-slate-700 text-white font-sans overflow-hidden flex flex-col relative">
+              <div className="pt-12 pb-6 px-6 shrink-0 border-b border-white/5 bg-slate-600/50 backdrop-blur-md z-20">
+                  <div className="flex items-center gap-4">
+                      <button onClick={() => setView('home')} className="w-10 h-10 rounded-full bg-slate-900/50 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors">
+                          <ArrowLeft className="w-5 h-5 text-slate-300" />
+                      </button>
+                      <div className="flex-1">
+                          <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
+                              <BookA className="w-5 h-5 text-blue-400" /> Grammatica
+                          </h1>
+                      </div>
+                  </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto px-6 py-8 space-y-10 relative [&::-webkit-scrollbar]:hidden">
+                  <div className="absolute left-10 top-12 bottom-12 w-0.5 bg-blue-900/30 z-0 hidden sm:block"></div>
+
+                  {Object.entries(GRAMMAR_BY_LEVEL).map(([level, rules]) => (
+                      <div key={level} className="relative z-10">
+                          <div className="flex items-center gap-3 mb-5 sticky top-0 bg-transparent backdrop-blur-md py-3 z-20">
+                              <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 border-2 bg-slate-900 border-blue-500 text-blue-400 font-bold text-xs shadow-lg shadow-blue-500/20">
+                                  {level}
+                              </div>
+                              <h2 className="text-xl font-bold text-white leading-tight drop-shadow-md">Livello {level}</h2>
+                          </div>
+                          
+                          <div className="space-y-4 sm:pl-10">
+                              {rules.map(ruleTitle => {
+                                  const ruleData = GRAMMAR_MATRIX[ruleTitle];
+                                  if (!ruleData) return null;
+                                  return (
+                                      <div key={ruleTitle} onClick={() => setShowGrammarModal(ruleTitle)} className="relative p-5 rounded-3xl border transition-all shadow-lg bg-slate-900/80 backdrop-blur-sm border-white/5 hover:border-blue-500/50 cursor-pointer active:scale-95 flex justify-between items-center gap-4">
+                                          <div className="flex-1">
+                                              <h3 className="font-bold text-base mb-1 text-slate-100">{ruleData.title}</h3>
+                                              <p className="text-xs text-slate-400 line-clamp-1">{ruleData.rules.join(' ')}</p>
+                                          </div>
+                                          <div className="w-10 h-10 rounded-full bg-slate-600/80 flex items-center justify-center shrink-0 text-slate-400 border border-white/5">
+                                              <ChevronRight className="w-5 h-5" />
+                                          </div>
+                                      </div>
+                                  );
+                              })}
+                          </div>
+                      </div>
+                  ))}
+              </div>
+
+              {showGrammarModal && (
+                  <div className="fixed inset-0 z-50 bg-slate-600/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 animate-in fade-in">
+                      <div className="bg-slate-900 border border-blue-500/30 rounded-3xl p-6 w-full max-w-sm shadow-2xl flex flex-col animate-in slide-in-from-bottom-4">
+                          <div className="flex justify-between items-start mb-6 gap-4">
+                              <div>
+                                  <span className="text-[10px] uppercase font-bold tracking-widest text-blue-400 mb-1 block">Scegli Modalità</span>
+                                  <h3 className="text-xl font-bold text-white leading-tight">{GRAMMAR_MATRIX[showGrammarModal]?.title}</h3>
+                              </div>
+                              <button onClick={() => setShowGrammarModal(null)} className="text-slate-400 hover:text-white cursor-pointer bg-slate-600 rounded-full p-1"><X className="w-5 h-5"/></button>
+                          </div>
+                          
+                          <div className="flex flex-col gap-3">
+                              <button 
+                                  onClick={() => { startLesson('grammar', showGrammarModal, 'study'); setShowGrammarModal(null); }}
+                                  className="w-full text-left p-4 rounded-2xl border border-slate-700 bg-slate-600 hover:bg-blue-900/30 hover:border-blue-500/50 transition-all cursor-pointer flex gap-4 items-center group"
+                              >
+                                  <div className="w-12 h-12 rounded-full bg-blue-500/20 text-blue-400 flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform">
+                                      <BookOpen className="w-6 h-6" />
+                                  </div>
+                                  <div>
+                                      <div className="font-bold text-white text-lg">Studia la regola</div>
+                                      <div className="text-xs text-slate-400 mt-0.5">Teoria ed esempi spiegati dall'IA.</div>
+                                  </div>
+                              </button>
+
+                              <button 
+                                  onClick={() => { startLesson('grammar', showGrammarModal, 'review'); setShowGrammarModal(null); }}
+                                  className="w-full text-left p-4 rounded-2xl border border-slate-700 bg-slate-600 hover:bg-amber-900/30 hover:border-amber-500/50 transition-all cursor-pointer flex gap-4 items-center group"
+                              >
+                                  <div className="w-12 h-12 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform">
+                                      <Zap className="w-6 h-6" />
+                                  </div>
+                                  <div>
+                                      <div className="font-bold text-white text-lg">Fai Pratica</div>
+                                      <div className="text-xs text-slate-400 mt-0.5">Esercitati creando frasi e ricevi correzioni.</div>
+                                  </div>
+                              </button>
+                          </div>
+                      </div>
+                  </div>
+              )}
+          </div>
+      );
+
+  } else if (view === 'phonetics_path') {
+      appContent = (
+          <div className="min-h-screen bg-gradient-to-br from-slate-950 via-rose-950/20 to-slate-700 text-white font-sans overflow-hidden flex flex-col relative">
+              <div className="pt-12 pb-6 px-6 shrink-0 border-b border-white/5 bg-slate-600/50 backdrop-blur-md z-20">
+                  <div className="flex items-center gap-4">
+                      <button onClick={() => setView('home')} className="w-10 h-10 rounded-full bg-slate-900/50 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors">
+                          <ArrowLeft className="w-5 h-5 text-slate-300" />
+                      </button>
+                      <div className="flex-1">
+                          <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
+                              <Mic className="w-5 h-5 text-rose-400" /> Fonetica (IPA)
+                          </h1>
+                      </div>
+                  </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto px-4 py-6 space-y-8 [&::-webkit-scrollbar]:hidden">
+                  {Object.entries(PHONETICS_DATA).map(([category, sounds]) => {
+                      let colorClass = "text-rose-400 border-rose-500";
+                      let bgClass = "bg-rose-500/10 hover:bg-rose-500/20 hover:border-rose-400";
+                      if (category === 'Dittonghi') { colorClass = "text-amber-400 border-amber-500"; bgClass = "bg-amber-500/10 hover:bg-amber-500/20 hover:border-amber-400"; }
+                      if (category === 'Consonanti') { colorClass = "text-cyan-400 border-cyan-500"; bgClass = "bg-cyan-500/10 hover:bg-cyan-500/20 hover:border-cyan-400"; }
+
+                      return (
+                          <div key={category}>
+                              <h2 className={`text-lg font-bold mb-4 px-2 flex items-center gap-2 ${colorClass.split(' ')[0]}`}>
+                                  {category}
+                              </h2>
+                              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-3">
+                                  {sounds.map(sound => (
+                                      <div 
+                                          key={sound.symbol} 
+                                          onClick={() => startLesson('phonetics', sound.symbol, 'study')}
+                                          className={`aspect-square rounded-2xl border border-white/5 ${bgClass} transition-all cursor-pointer active:scale-95 flex flex-col items-center justify-center p-2 text-center shadow-lg bg-slate-900/80 backdrop-blur-sm relative group`}
+                                      >
+                                          <span className="text-3xl font-serif text-white group-hover:scale-110 transition-transform">{sound.symbol}</span>
+                                          <span className="text-[9px] text-slate-400 mt-2 opacity-70 line-clamp-1 w-full px-1">{sound.desc}</span>
+                                      </div>
+                                  ))}
+                              </div>
+                          </div>
+                      );
+                  })}
+              </div>
+          </div>
+      );
+
+  } else if (view === 'flashcards') {
+      const currentKey = flashcardQueue[0];
+      const cardData = currentKey ? knownWords[currentKey] : null;
+
+      appContent = (
+          <div className="min-h-screen bg-gradient-to-br from-indigo-700 via-slate-700 to-purple-950 text-white font-sans overflow-hidden flex flex-col relative animate-in fade-in">
+              <div className="pt-12 pb-4 px-6 shrink-0 flex items-center gap-4 border-b border-white/10 bg-slate-600/50 backdrop-blur-md">
+                  <button onClick={() => setView('home')} className="w-10 h-10 rounded-full bg-slate-900/80 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors">
+                      <ArrowLeft className="w-5 h-5 text-slate-300" />
+                  </button>
+                  <h1 className="text-xl font-bold tracking-tight flex-1">Ripasso SRS</h1>
+                  <span className="text-sm font-bold text-slate-400 bg-slate-900/80 px-3 py-1 rounded-full border border-slate-700">
+                      {flashcardQueue.length} da fare
+                  </span>
+              </div>
+
+              <div className="flex-1 px-6 py-10 flex flex-col items-center justify-center relative">
+                  {!cardData ? (
+                      <div className="text-center animate-in zoom-in-95 duration-500">
+                          <CheckCircle2 className="w-20 h-20 text-emerald-400 mx-auto mb-6 drop-shadow-[0_0_15px_rgba(52,211,153,0.5)]" />
+                          <h2 className="text-2xl font-bold mb-2">Tutto completato!</h2>
+                          <p className="text-slate-400">Non ci sono vocaboli da ripassare per oggi.</p>
+                          <button onClick={() => setView('home')} className="mt-8 px-6 py-3 bg-indigo-600 hover:bg-indigo-500 rounded-xl font-bold transition-colors cursor-pointer shadow-lg shadow-indigo-500/20">
+                              Torna alla Home
+                          </button>
+                      </div>
+                  ) : (
+                      <div className="w-full max-w-sm flex flex-col items-center h-full max-h-[500px]">
+                          <div 
+                              onClick={() => !showCardBack && setShowCardBack(true)}
+                              className={`w-full flex-1 bg-slate-900/80 backdrop-blur-md border ${showCardBack ? 'border-indigo-500/50 shadow-indigo-500/10' : 'border-white/10 hover:border-slate-500'} rounded-3xl p-8 flex flex-col items-center justify-center text-center shadow-2xl transition-all duration-300 relative overflow-hidden ${!showCardBack ? 'cursor-pointer active:scale-95' : ''}`}
+                          >
+                              <div className="absolute top-4 right-4 text-xs font-bold text-slate-400 bg-slate-600 px-3 py-1 rounded-md border border-slate-800 shadow-inner">Lvl {cardData.srsLevel}</div>
+                              
+                              <div className={`transition-all duration-300 ease-in-out flex justify-center w-full ${showCardBack ? 'opacity-100 h-auto mb-3 scale-100' : 'opacity-0 h-0 overflow-hidden scale-95 pointer-events-none'}`}>
+                                  <button
+                                      onClick={(e) => { e.stopPropagation(); handleFlashcardAnswer(true, true); }}
+                                      className="px-2.5 py-1.5 bg-blue-900/30 border border-blue-500/30 hover:bg-blue-900/50 text-blue-300 rounded-full font-bold text-[10px] uppercase tracking-wider flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                                      title="Segna come già masterizzata (non verrà più ripassata)"
+                                  >
+                                      <Crown className="w-3 h-3" /> Masterizzata
+                                  </button>
+                              </div>
+
+                              <h2 className="text-4xl font-bold text-amber-400 mb-6 break-words w-full drop-shadow-md">{cardData.word}</h2>
+                              
+                              {!showCardBack ? (
+                                  <div className="mt-auto text-sm text-slate-400 flex items-center gap-2 animate-pulse font-medium">
+                                      <RotateCcw className="w-4 h-4" /> Tocca per girare la carta
+                                  </div>
+                              ) : (
+                                  <div className="w-full flex flex-col items-center animate-in fade-in slide-in-from-bottom-4">
+                                      <div className="w-full h-px bg-gradient-to-r from-transparent via-slate-600 to-transparent my-4"></div>
+                                      <span className="text-xs uppercase tracking-widest text-indigo-400 font-bold mb-2">Traduzione</span>
+                                      <p className="text-xl text-white font-medium break-words w-full px-2">{cardData.translation}</p>
+                                      
+                                      {cardData.example && (
+                                          <>
+                                              <span className="text-xs uppercase tracking-widest text-slate-400 font-bold mt-6 mb-2">Esempio in contesto</span>
+                                              <p className="text-sm text-slate-300 italic w-full">"{cardData.example}"</p>
+                                          </>
+                                      )}
+                                      
+                                      <div className="flex gap-2 mt-6">
+                                          <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(cardData.word, tutor?.voice || 'Kore', false); }} className="p-2 bg-slate-600 rounded-full hover:bg-slate-600 text-amber-300 transition cursor-pointer border border-slate-700" title="Ascolta Normale">
+                                              <Volume2 className="w-5 h-5" />
+                                          </button>
+                                          <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(cardData.word, tutor?.voice || 'Kore', true); }} className="p-2 bg-slate-600 rounded-full hover:bg-slate-600 text-amber-300 transition cursor-pointer border border-slate-700" title="Ascolta Lentamente">
+                                              <Turtle className="w-5 h-5" />
+                                          </button>
+                                      </div>
+                                  </div>
+                              )}
+                          </div>
+
+                          <div className={`w-full mt-6 flex gap-3 transition-all duration-300 ${showCardBack ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4 pointer-events-none'}`}>
+                              <button onClick={() => handleFlashcardAnswer(false)} className="flex-1 py-4 bg-slate-900/80 backdrop-blur-md border border-red-500/30 hover:bg-red-950/40 text-red-400 rounded-2xl font-bold text-lg flex items-center justify-center gap-2 transition-colors shadow-lg cursor-pointer">
+                                  <XCircle className="w-5 h-5" /> Sbagliato
+                              </button>
+                              <button onClick={() => handleFlashcardAnswer(true)} className="flex-1 py-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl font-bold text-lg flex items-center justify-center gap-2 transition-colors shadow-lg shadow-emerald-500/20 cursor-pointer border border-emerald-500">
+                                  <CheckCircle2 className="w-5 h-5" /> Giusto
+                              </button>
+                          </div>
+                      </div>
+                  )}
+              </div>
+          </div>
+      );
+
+  } else if (view === 'known_words') {
+    appContent = (
+      <div className="min-h-screen bg-gradient-to-br from-slate-950 via-emerald-950/20 to-teal-950/20 text-white font-sans overflow-hidden flex flex-col relative">
+        <div className="pt-12 pb-4 px-6 shrink-0 flex items-center gap-4 border-b border-white/5 bg-slate-600/50 backdrop-blur-md">
+          <button onClick={() => setView('home')} className="w-10 h-10 rounded-full bg-slate-900/80 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors">
+            <ArrowLeft className="w-5 h-5 text-slate-300" />
+          </button>
+          <h1 className="text-xl font-bold tracking-tight flex-1">Vocaboli Conosciuti</h1>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-6 space-y-4 [&::-webkit-scrollbar]:hidden">
+          {Object.keys(knownWords).length === 0 ? (
+            <div className="text-center text-slate-500 mt-10">
+               <CheckCircle2 className="w-12 h-12 mx-auto mb-4 opacity-80" />
+               <p>Non hai ancora marcato nessun vocabolo come "Conosciuto".</p>
+            </div>
+          ) : (
+            Object.entries(knownWords)
+              .sort((a, b) => (b[1].addedAt || 0) - (a[1].addedAt || 0))
+              .map(([key, data]) => (
+              <div key={key} className={`bg-slate-900/80 backdrop-blur-sm border ${data.srsLevel === 'M' ? 'border-blue-500/50 shadow-blue-500/10' : data.needsDisambiguation ? 'border-red-500/50 shadow-red-500/10' : 'border-white/5 shadow-lg'} rounded-2xl p-5 flex flex-col transition-colors`}>
+                <div className="flex justify-between items-start gap-4 mb-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                     <span 
+                        onClick={() => { if (!data.example && !generatingExamples[key]) handleGenerateExample(key, true); }}
+                        className={`text-lg font-bold leading-tight break-words cursor-pointer hover:underline decoration-dashed ${data.srsLevel === 'M' ? 'text-blue-300 decoration-blue-500/50' : 'text-emerald-400 decoration-emerald-500/50'}`}
+                        title="Clicca per generare o rigenerare la frase di esempio"
+                     >
+                        {data.word}
+                     </span>
+                     
+                     <div className="flex gap-1 shrink-0">
+                        <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(data.word, tutor?.voice || 'Kore', false); }} className={`p-1 rounded-full transition cursor-pointer ${data.srsLevel === 'M' ? 'bg-blue-500/10 hover:bg-blue-500/30 text-blue-300' : 'bg-emerald-500/10 hover:bg-emerald-500/30 text-emerald-300'}`} title="Ascolta Normale">
+                           <Volume2 className="w-4 h-4" />
+                        </button>
+                     </div>
+                     {data.phonetics && (
+                        <span className="text-lg text-white font-mono font-normal tracking-wide opacity-90">
+                           {data.phonetics}
+                        </span>
+                     )}
+                     {data.srsLevel === 'M' ? (
+                         <span className="text-[9px] uppercase font-bold bg-blue-900/50 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full flex items-center gap-1 shadow-inner">
+                             <Crown className="w-3 h-3" /> Masterizzata
+                         </span>
+                     ) : (
+                         <span className="text-[9px] uppercase font-bold bg-emerald-900/30 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full shadow-inner" title="Ultimo ripasso: calcolo il prossimo da questa data">
+                             Lvl {data.srsLevel} • {formatDateDDMMYY(data.lastReviewedAt)}
+                         </span>
+                     )}
+                     {data.needsDisambiguation && (
+                        <button onClick={() => openDisambiguation(key, 'known')} className="bg-red-500/20 hover:bg-red-500/40 text-red-400 border border-red-500/50 rounded-full p-1 transition-colors cursor-pointer animate-pulse" title="Scegli il significato corretto">
+                           <AlertCircle className="w-4 h-4" />
+                        </button>
+                     )}
+                  </div>
+                  
+                  <div className="flex gap-2 shrink-0">
+                    <button 
+                      onClick={() => {
+                        handleSetVocabulary(prev => ({...prev, [key]: { word: data.word, translation: data.translation, count: 0, needsDisambiguation: false, addedAt: Date.now(), example: data.example, phonetics: data.phonetics }}));
+                        handleSetKnownWords(prev => { const next = {...prev}; delete next[key]; return next; });
+                      }} 
+                      className="text-xs bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/40 px-3 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1 border border-indigo-500/30" 
+                      title="Sposta in Da Studiare"
+                    >
+                      <BookMarked className="w-3.5 h-3.5" />
+                    </button>
+                    <button 
+                      onClick={() => {
+                        handleSetKnownWords(prev => { const next = {...prev}; delete next[key]; return next; });
+                      }} 
+                      className="text-xs bg-red-500/10 text-red-400 hover:bg-red-500/20 px-3 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1 border border-red-500/30" 
+                      title="Elimina"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                
+                <div className={`text-sm italic break-words border-l-2 pl-3 ${!data.needsDisambiguation && (data.example || generatingExamples[key]) ? 'mb-4' : ''} ${data.needsDisambiguation ? 'text-red-300 border-red-500/50' : data.srsLevel === 'M' ? 'text-slate-300 border-blue-500/50' : 'text-slate-300 border-emerald-500/50'}`}>
+                  {data.translation || 'Nessuna traduzione'}
+                </div>
+
+                {!data.needsDisambiguation && (data.example || generatingExamples[key]) && (
+                <div className="bg-slate-600/80 rounded-xl p-3 flex justify-between items-start gap-3 border border-white/5 animate-in fade-in slide-in-from-top-2 mt-2">
+                  <div className="text-sm flex-1 min-w-0">
+                    {generatingExamples[key] ? (
+                      <span className="flex items-center gap-2 text-emerald-400 animate-pulse text-xs py-2"><Loader2 className="w-3 h-3 animate-spin"/> Generazione frase in corso...</span>
+                    ) : (
+                      <div className="flex flex-col items-start w-full">
+                        <div 
+                          onClick={() => handleExampleClick(key, true)}
+                          className="group relative rounded-xl px-3 py-2 bg-slate-600/50 text-slate-100 border border-slate-600/30 cursor-pointer transition-all active:scale-[0.98] w-full hover:bg-slate-600/80"
+                        >
+                          <div className="flex justify-between items-start gap-3">
+                             <p className="tracking-wide select-text chat-bubble-text break-words flex-1">"{data.example}"</p>
+                             <div className="flex gap-1 shrink-0 mt-0.5 items-center">
+                                <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(data.example, tutor?.voice || 'Kore', false); }} className="p-1.5 bg-slate-900/50 rounded-full hover:bg-slate-600/50 transition text-white border border-white/10 cursor-pointer" title="Ascolta Normale">
+                                   <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                                </button>
+                             </div>
+                          </div>
+                          
+                          {exampleTranslationState[key]?.show && (
+                            <div className="mt-2 pt-2 border-t border-slate-600/50 text-emerald-300 text-sm font-medium animate-in fade-in slide-in-from-top-1">
+                              {exampleTranslationState[key]?.isTranslating ? (
+                                <span className="flex items-center gap-2 opacity-70"><Loader2 className="w-4 h-4 animate-spin" /> Traduzione...</span>
+                              ) : (
+                                <div className="flex justify-between items-start gap-2 whitespace-pre-wrap">
+                                  <span className="flex items-start gap-2 flex-1"><Languages className="w-4 h-4 mt-0.5 shrink-0 opacity-70" />{exampleTranslationState[key]?.text}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {data.example && !generatingExamples[key] && (
+                  <button 
+                    onClick={() => handleGenerateExample(key, true)}
+                    className="w-10 h-10 shrink-0 rounded-full bg-emerald-600/20 text-emerald-400 flex items-center justify-center hover:bg-emerald-600/40 transition-colors cursor-pointer border border-emerald-500/30 shadow-inner mt-1"
+                    title="Rigenera frase"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                  )}
+                </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+        {disambiguationKey && disambiguationList === 'known' && (
+             <div className="fixed inset-0 z-50 bg-slate-600/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+                 <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 w-full max-w-sm shadow-2xl flex flex-col">
+                     <div className="flex justify-between items-center mb-6">
+                         <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                            <AlertCircle className="w-5 h-5 text-red-400" />
+                            Risolvi Ambiguità
+                         </h3>
+                         <button onClick={() => setDisambiguationKey(null)} className="text-slate-400 hover:text-white cursor-pointer"><X className="w-5 h-5"/></button>
+                     </div>
+                     <p className="text-sm text-slate-300 mb-2">Il termine <span className="text-emerald-400 font-bold">"{knownWords[disambiguationKey]?.word}"</span> ha più significati. Scegli quello corretto per generare la frase d'esempio giusta:</p>
+                     <div className="flex flex-col gap-2 mb-6">
+                         {disambiguationOptions.map((opt, idx) => (
+                             <button 
+                                 key={idx}
+                                 onClick={() => setSelectedDisambiguation(opt)}
+                                 className={`text-left px-4 py-3 rounded-xl border transition-all cursor-pointer ${selectedDisambiguation === opt ? 'bg-indigo-600 border-indigo-500 text-white' : 'bg-slate-600 border-slate-700 text-slate-300 hover:bg-slate-600'}`}
+                             >
+                                 {opt}
+                             </button>
+                         ))}
+                     </div>
+                     <button 
+                         onClick={confirmDisambiguation}
+                         disabled={!selectedDisambiguation}
+                         className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-3 rounded-xl transition-colors cursor-pointer"
+                     >
+                         Conferma
+                     </button>
+                 </div>
+             </div>
+         )}
+      </div>
+    );
+
+  } else if (view === 'vocabulary') {
+    appContent = (
+      <div className="min-h-screen bg-gradient-to-br from-slate-950 via-indigo-950/30 to-amber-950/20 text-white font-sans overflow-hidden flex flex-col relative">
+        <div className="pt-12 pb-4 px-6 shrink-0 flex items-center gap-4 border-b border-white/5 bg-slate-600/50 backdrop-blur-md">
+          <button onClick={() => setView('home')} className="w-10 h-10 rounded-full bg-slate-900/80 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors">
+            <ArrowLeft className="w-5 h-5 text-slate-300" />
+          </button>
+          <h1 className="text-xl font-bold tracking-tight flex-1">I tuoi Vocaboli</h1>
+          {Object.keys(vocabulary).length > 0 && (
+            <button onClick={handleExportVocab} className="text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-xl border border-indigo-500 flex items-center gap-1.5 transition-colors cursor-pointer shadow-lg shadow-indigo-500/20 font-bold font-sans">
+              {exportCopied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4"/>}
+              {exportCopied ? 'Copiati!' : 'Copia Tutti'}
+            </button>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-6 space-y-4 [&::-webkit-scrollbar]:hidden">
+          {Object.keys(vocabulary).length === 0 ? (
+            <div className="text-center text-slate-500 mt-10">
+               <BookOpen className="w-12 h-12 mx-auto mb-4 opacity-80" />
+               <p>Nessun vocabolo salvato.</p>
+               <p className="text-xs mt-2">Evidenzia le parole in chat per aggiungerle.</p>
+            </div>
+          ) : (
+            Object.entries(vocabulary)
+              .sort((a, b) => {
+                 const timeDiff = (b[1].addedAt || 0) - (a[1].addedAt || 0);
+                 if (timeDiff !== 0) return timeDiff;
+                 return a[1].word.localeCompare(b[1].word);
+              })
+              .map(([key, data]) => (
+              <div key={key} className={`bg-slate-900/80 backdrop-blur-sm border ${data.needsDisambiguation ? 'border-red-500/50 shadow-red-500/10' : 'border-white/5 shadow-lg'} rounded-2xl p-5 flex flex-col transition-colors`}>
+                
+                <div className="flex justify-between items-start mb-2 gap-4">
+                  <div className="flex items-center gap-2 flex-wrap">
+                     <span 
+                        onClick={() => { if (!data.example && !generatingExamples[key]) handleGenerateExample(key, false); }}
+                        className="text-lg font-bold text-amber-400 leading-tight break-words cursor-pointer hover:underline decoration-amber-500/50 decoration-dashed"
+                        title="Clicca per generare o rigenerare la frase di esempio"
+                     >
+                        {data.word}
+                     </span>
+                     <div className="flex gap-1 shrink-0">
+                        <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(data.word, tutor?.voice || 'Kore', false); }} className="p-1 bg-amber-500/10 rounded-full hover:bg-amber-500/30 transition text-amber-300 cursor-pointer" title="Ascolta Normale">
+                           <Volume2 className="w-4 h-4" />
+                        </button>
+                     </div>
+                     {data.phonetics && (
+                        <span className="text-lg text-white font-mono font-normal tracking-wide opacity-90">
+                           {data.phonetics}
+                        </span>
+                     )}
+                     {data.needsDisambiguation && (
+                        <button onClick={() => openDisambiguation(key, 'vocab')} className="bg-red-500/20 hover:bg-red-500/40 text-red-400 border border-red-500/50 rounded-full p-1 transition-colors cursor-pointer animate-pulse" title="Scegli il significato corretto">
+                           <AlertCircle className="w-4 h-4" />
+                        </button>
+                     )}
+                  </div>
+                  <div className="flex flex-col items-end gap-2 shrink-0">
+                    <span className={`text-[10px] uppercase font-bold tracking-wider px-2 py-1 rounded-full ${data.count >= 10 ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-600 text-slate-400 border border-slate-700'}`}>
+                      {data.count >= 10 ? 'Imparato' : `${data.count}/10 Ripassi`}
+                    </span>
+                  </div>
+                </div>
+                
+                <div className="flex justify-between items-start gap-4">
+                  <div className={`text-sm italic break-words border-l-2 pl-3 ${!data.needsDisambiguation && (data.example || generatingExamples[key]) ? 'mb-4' : ''} ${data.needsDisambiguation ? 'text-red-300 border-red-500/50' : 'text-slate-300 border-indigo-500/50'}`}>
+                    {data.translation || 'Traduzione non disponibile'}
+                  </div>
+                  <div className="flex gap-2 shrink-0 -mt-1">
+                      <button 
+                        onClick={() => {
+                          handleSetKnownWords(prev => ({...prev, [key]: { word: data.word, translation: data.translation, srsLevel: 1, lastReviewedAt: Date.now(), addedAt: Date.now(), example: data.example, phonetics: data.phonetics }}));
+                          handleSetVocabulary(prev => { const next = {...prev}; delete next[key]; return next; });
+                        }} 
+                        className="text-emerald-500/60 hover:text-emerald-400 hover:bg-emerald-500/10 p-1.5 rounded transition-colors cursor-pointer" 
+                        title="Sposta in Conosciute (lvl 1 di oggi)"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                      </button>
+                      <button 
+                        onClick={() => setKeyToDelete(key)} 
+                        className="text-red-500/60 hover:text-red-400 hover:bg-red-500/10 p-1.5 rounded transition-colors cursor-pointer" 
+                        title="Elimina vocabolo"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                  </div>
+                </div>
+                
+                {!data.needsDisambiguation && (data.example || generatingExamples[key]) && (
+                <div className="bg-slate-600/80 rounded-xl p-3 flex justify-between items-start gap-3 border border-white/5 animate-in fade-in slide-in-from-top-2 mt-2">
+                  <div className="text-sm flex-1 min-w-0">
+                    {generatingExamples[key] ? (
+                      <span className="flex items-center gap-2 text-indigo-400 animate-pulse text-xs py-2"><Loader2 className="w-3 h-3 animate-spin"/> Generazione frase in corso...</span>
+                    ) : (
+                      <div className="flex flex-col items-start w-full">
+                        <div 
+                          onClick={() => handleExampleClick(key, false)}
+                          className="group relative rounded-xl px-3 py-2 bg-slate-600/50 text-slate-100 border border-slate-600/30 cursor-pointer transition-all active:scale-[0.98] w-full hover:bg-slate-600/80"
+                        >
+                          <div className="flex justify-between items-start gap-3">
+                             <p className="tracking-wide select-text chat-bubble-text break-words flex-1">"{data.example}"</p>
+                             <div className="flex gap-1 shrink-0 mt-0.5 items-center">
+                                <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(data.example, tutor?.voice || 'Kore', false); }} className="p-1.5 bg-slate-900/50 rounded-full hover:bg-slate-600/50 transition text-white border border-white/10 cursor-pointer" title="Ascolta Normale">
+                                   <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                                </button>
+                             </div>
+                          </div>
+                          
+                          {exampleTranslationState[key]?.show && (
+                            <div className="mt-2 pt-2 border-t border-slate-600/50 text-emerald-300 text-sm font-medium animate-in fade-in slide-in-from-top-1">
+                              {exampleTranslationState[key]?.isTranslating ? (
+                                <span className="flex items-center gap-2 opacity-70"><Loader2 className="w-4 h-4 animate-spin" /> Traduzione...</span>
+                              ) : (
+                                <div className="flex justify-between items-start gap-2 whitespace-pre-wrap">
+                                  <span className="flex items-start gap-2 flex-1"><Languages className="w-4 h-4 mt-0.5 shrink-0 opacity-70" />{exampleTranslationState[key]?.text}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {data.example && !generatingExamples[key] && (
+                  <button 
+                    onClick={() => handleGenerateExample(key, false)}
+                    className="w-10 h-10 shrink-0 rounded-full bg-indigo-600/20 text-indigo-400 flex items-center justify-center hover:bg-indigo-600/40 transition-colors cursor-pointer border border-indigo-500/30 shadow-inner mt-1"
+                    title="Rigenera frase"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                  )}
+                </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        {disambiguationKey && disambiguationList === 'vocab' && (
+            <div className="fixed inset-0 z-50 bg-slate-600/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+                <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 w-full max-w-sm shadow-2xl flex flex-col">
+                    <div className="flex justify-between items-center mb-6">
+                        <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                           <AlertCircle className="w-5 h-5 text-red-400" />
+                           Risolvi Ambiguità
+                        </h3>
+                        <button onClick={() => setDisambiguationKey(null)} className="text-slate-400 hover:text-white cursor-pointer"><X className="w-5 h-5"/></button>
+                    </div>
+                    <p className="text-sm text-slate-300 mb-2">Il termine <span className="text-amber-400 font-bold">"{vocabulary[disambiguationKey]?.word}"</span> ha più significati. Scegli quello corretto per generare la frase d'esempio giusta:</p>
+                    <div className="flex flex-col gap-2 mb-6">
+                        {disambiguationOptions.map((opt, idx) => (
+                            <button 
+                                key={idx}
+                                onClick={() => setSelectedDisambiguation(opt)}
+                                className={`text-left px-4 py-3 rounded-xl border transition-all cursor-pointer ${selectedDisambiguation === opt ? 'bg-indigo-600 border-indigo-500 text-white' : 'bg-slate-600 border-slate-700 text-slate-300 hover:bg-slate-600'}`}
+                            >
+                                {opt}
+                            </button>
+                        ))}
+                    </div>
+                    <button 
+                        onClick={confirmDisambiguation}
+                        disabled={!selectedDisambiguation}
+                        className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-3 rounded-xl transition-colors cursor-pointer"
+                    >
+                        Conferma
+                    </button>
+                </div>
+            </div>
+        )}
+
+        {keyToDelete && (
+            <div className="fixed inset-0 z-50 bg-slate-600/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+                <div className="bg-slate-900 border border-red-500/50 rounded-3xl p-6 w-full max-w-sm shadow-2xl flex flex-col">
+                    <div className="flex justify-between items-center mb-4">
+                        <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                           <Trash2 className="w-5 h-5 text-red-500" />
+                           Elimina Vocabolo
+                        </h3>
+                        <button onClick={() => setKeyToDelete(null)} className="text-slate-400 hover:text-white cursor-pointer"><X className="w-5 h-5"/></button>
+                    </div>
+                    <p className="text-sm text-slate-300 mb-6">Sei sicuro di voler eliminare definitivamente <span className="text-amber-400 font-bold">"{vocabulary[keyToDelete]?.word}"</span> dal tuo vocabolario? L'azione non può essere annullata.</p>
+                    <div className="flex gap-3">
+                        <button 
+                            onClick={() => setKeyToDelete(null)}
+                            className="flex-1 bg-slate-600 hover:bg-slate-600 text-white font-bold py-3 rounded-xl transition-colors cursor-pointer border border-white/10"
+                        >
+                            Annulla
+                        </button>
+                        <button 
+                            onClick={() => {
+                                handleSetVocabulary(prev => {
+                                    const next = { ...prev };
+                                    delete next[keyToDelete];
+                                    return next;
+                                });
+                                setKeyToDelete(null);
+                            }}
+                            className="flex-1 bg-red-600 hover:bg-red-500 text-white font-bold py-3 rounded-xl transition-colors cursor-pointer shadow-lg shadow-red-500/20"
+                        >
+                            Elimina
+                        </button>
+                    </div>
+                </div>
+            </div>
+        )}
+      </div>
+    );
+
+  } else if (view === 'lesson_summary') {
+    appContent = (
+      <div className="min-h-screen bg-gradient-to-br from-indigo-700 via-slate-700 to-purple-950 text-white font-sans overflow-hidden flex flex-col relative animate-in fade-in">
+        <div className="pt-16 pb-6 px-6 shrink-0 border-b border-white/5 bg-slate-600/50 backdrop-blur-md">
+          <div className="w-16 h-16 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 border border-indigo-500/30 mb-4 shadow-lg shadow-indigo-500/10">
+            <ListChecks className="w-8 h-8" />
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight mb-2">Riepilogo Lezione</h1>
+          <p className="text-sm text-slate-300">Durante questa conversazione, l'IA ha introdotto questi vocaboli chiave. Scegli se aggiungerli al tuo piano di studi o se li conosci già.</p>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-6 space-y-4 [&::-webkit-scrollbar]:hidden">
+          {Object.values(sessionVocabulary).map((item) => (
+             <div key={item.key} className="bg-slate-900/80 backdrop-blur-md border border-white/5 shadow-lg rounded-2xl p-5 flex flex-col gap-4">
+                <div>
+                   <div className="flex items-center gap-2 mb-1">
+                      <span className="font-bold text-xl text-amber-400 drop-shadow-sm">{item.word}</span>
+                      <div className="flex gap-1 shrink-0">
+                          <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(item.word, tutor?.voice || 'Kore', false); }} className="p-1.5 bg-slate-600 rounded-full hover:bg-slate-600 transition text-amber-300 cursor-pointer">
+                             <Volume2 className="w-4 h-4" />
+                          </button>
+                      </div>
+                   </div>
+                   <div className="text-sm text-slate-300 italic border-l-2 border-indigo-500/50 pl-2">{item.translation}</div>
+                </div>
+                
+                <div className="flex bg-slate-600/80 rounded-xl p-1.5 border border-white/5 w-full">
+                   <button 
+                      onClick={() => setSummaryChoices(p => ({...p, [item.key]: 'study'}))} 
+                      className={`flex-1 py-2.5 rounded-lg text-sm font-bold transition-all cursor-pointer ${summaryChoices[item.key] === 'study' ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'}`}
+                   >
+                      Da Studiare
+                   </button>
+                   <button 
+                      onClick={() => setSummaryChoices(p => ({...p, [item.key]: 'known'}))} 
+                      className={`flex-1 py-2.5 rounded-lg text-sm font-bold transition-all cursor-pointer ${summaryChoices[item.key] === 'known' ? 'bg-emerald-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'}`}
+                   >
+                      Conosco Già
+                   </button>
+                </div>
+             </div>
+          ))}
+        </div>
+
+        <div className="p-6 shrink-0 bg-slate-600/80 backdrop-blur-md border-t border-white/5">
+            <button onClick={saveSummaryAndExit} className="w-full bg-indigo-600 hover:bg-indigo-500 transition-colors text-white font-bold py-4 rounded-xl shadow-lg shadow-indigo-500/20 cursor-pointer font-sans">
+                Salva e Torna alla Home
+            </button>
+        </div>
+      </div>
+    );
+  } else if (view === 'path') {
+    const totalTopics = Object.values(TOPICS).flat().length;
+    const completedCount = Object.keys(progress).length;
+    const progressPercentage = Math.round((completedCount / totalTopics) * 100) || 0;
+
+    appContent = (
+      <div className="min-h-screen bg-gradient-to-br from-indigo-700/50 via-slate-700 to-purple-950/30 text-white font-sans overflow-hidden flex flex-col relative">
+        <div className="pt-12 pb-6 px-6 shrink-0 border-b border-white/5 bg-slate-600/50 backdrop-blur-md z-20">
+          <div className="flex items-center gap-4 mb-4">
+            <button onClick={() => setView('home')} className="w-10 h-10 rounded-full bg-slate-900/80 border border-slate-700 flex items-center justify-center cursor-pointer hover:bg-slate-600 transition-colors">
+              <ArrowLeft className="w-5 h-5 text-slate-300" />
+            </button>
+            <div className="flex-1">
+              <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
+                <Map className="w-5 h-5 text-indigo-400" /> Percorso di Studio
+              </h1>
+            </div>
+            <div className="w-10 h-10 rounded-full bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-lg shadow-amber-500/10">
+              <Trophy className="w-5 h-5" />
+            </div>
+          </div>
+          
+          <div className="space-y-2">
+            <div className="flex justify-between text-xs font-bold text-slate-400 uppercase tracking-widest">
+              <span>Progresso Globale</span>
+              <span className="text-indigo-400">{completedCount} / {totalTopics}</span>
+            </div>
+            <div className="h-2 bg-slate-600/80 rounded-full overflow-hidden border border-white/5">
+              <div 
+                className="h-full bg-indigo-500 transition-all duration-1000 ease-out shadow-[0_0_10px_rgba(99,102,241,0.5)]" 
+                style={{ width: `${progressPercentage}%` }} 
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-8 space-y-10 relative [&::-webkit-scrollbar]:hidden">
+          <div className="absolute left-10 top-12 bottom-12 w-0.5 bg-indigo-900/30 z-0 hidden sm:block"></div>
+
+          {Object.entries(TOPICS).map(([level, topics], levelIdx) => {
+            const levelTopicsCompleted = topics.filter(t => progress[t.title]).length;
+            const isLevelCompleted = levelTopicsCompleted === topics.length;
+
+            return (
+              <div key={level} className="relative z-10">
+                <div className="flex items-center gap-3 mb-5 sticky top-0 bg-transparent backdrop-blur-md py-3 z-20">
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 border-2 shadow-lg ${isLevelCompleted ? 'bg-emerald-500/20 border-emerald-500 text-emerald-400 shadow-emerald-500/20' : 'bg-slate-900 border-indigo-500 text-indigo-400 shadow-indigo-500/20'}`}>
+                     <Milestone className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-xl font-bold text-white leading-tight drop-shadow-md">{level}</h2>
+                    <p className="text-[10px] uppercase font-bold text-slate-300 tracking-wider">
+                      {levelTopicsCompleted} di {topics.length} completati
+                    </p>
+                  </div>
+                </div>
+                
+                <div className="space-y-4 sm:pl-10">
+                  {topics.map((t, i) => {
+                    const isCompleted = progress[t.title];
+                    return (
+                      <div key={t.title} className={`relative p-5 rounded-3xl border transition-all shadow-lg backdrop-blur-sm ${isCompleted ? 'bg-emerald-900/20 border-emerald-500/30' : 'bg-slate-900/80 border-white/5 hover:border-slate-600'}`}>
+                          <div className="flex justify-between items-center gap-4">
+                            <div className="flex-1">
+                              <h3 className={`font-bold text-base mb-1 flex items-center gap-2 ${isCompleted ? 'text-emerald-400' : 'text-slate-100'}`}>
+                                {t.title} {isCompleted && <CheckCircle2 className="w-4 h-4" />}
+                              </h3>
+                              <p className="text-sm text-slate-400 leading-relaxed">{t.desc}</p>
+                            </div>
+                            <button 
+                                onClick={() => { 
+                                  setSelectedTopic(t.title); 
+                                  startCall(TUTORS[0]);
+                                }} 
+                                className={`w-12 h-12 rounded-full flex items-center justify-center shrink-0 cursor-pointer shadow-lg transition-transform active:scale-90 ${isCompleted ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-500/30' : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-500/30'}`}
+                            >
+                                <Play className="w-5 h-5 ml-1" />
+                            </button>
+                          </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+
+  } else if (view === 'home') {
+    const dueFlashcardsCount = getDueCards().length;
+    const totalTopics = Object.values(TOPICS).flat().length;
+    const completedCount = Object.keys(progress).length;
+
+    appContent = (
+      <div className="min-h-screen bg-gradient-to-br from-indigo-700 via-slate-700 to-purple-950 text-white font-sans overflow-hidden flex flex-col">
+        <div className="pt-12 pb-4 px-6 shrink-0 border-b border-white/10 bg-slate-600/30 backdrop-blur-sm">
+          <div className="flex items-start justify-between mb-2">
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-6 h-6 text-indigo-400 drop-shadow-[0_0_8px_rgba(99,102,241,0.5)]" />
+<h1 className="text-2xl font-bold tracking-tight drop-shadow-md">LingoSpace Pro</h1>
+                <div className="relative">
+                  <select
+                    value={selectedTutorId}
+                    onChange={(e) => setSelectedTutorId(e.target.value)}
+                    className="bg-slate-600 border border-white/20 rounded-full px-2 py-1 text-sm cursor-pointer appearance-none text-white focus:outline-none"
+                  >
+                    <option value="sarah">🇬🇧</option>
+                    <option value="charlotte">🇩🇪</option>
+                    <option value="alice">🇫🇷</option>
+                  </select>
+                </div>
+              </div>
+<p className="text-slate-300 text-sm mt-1">Migliora il tuo inglese con {TUTORS.find(t => t.id === selectedTutorId)?.name}.</p>
+            </div>
+            
+            <div className="flex flex-col items-end gap-2 shrink-0">
+               {user && <span className="text-[10px] uppercase text-emerald-400 border border-emerald-500/30 px-2 py-1 rounded-full bg-emerald-500/10 tracking-widest flex items-center gap-1 shadow-sm" title="Sincronizzazione Cloud automatica per questa chat"><Check className="w-3 h-3"/> Auto-Save Attivo</span>}
+
+               <button 
+                 onClick={() => triggerBackupDownload(vocabulary, knownWords)}
+                 className="text-[10px] font-bold text-indigo-300 border border-indigo-500/30 px-3 py-1.5 rounded-full bg-indigo-500/10 flex items-center gap-1 cursor-pointer hover:bg-indigo-500/20 transition-colors shadow-sm mt-1 font-sans"
+                 title="Copia tutti i dati in locale per importarli in un'altra chat"
+               >
+                 <Copy className="w-3 h-3"/> Copia Dati in locale
+               </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-6 pb-12 [&::-webkit-scrollbar]:hidden">
+          
+          {/* GRIGLIA PRINCIPALE A 4 QUADRATONI */}
+<div className="grid grid-cols-2 gap-4 mb-6">
+{/* 1. TUTOR */}
+{(() => { const t = TUTORS.find(tu => tu.id === selectedTutorId) || TUTORS[0]; return ( <div onClick={() => startCall(t)} className="relative rounded-3xl overflow-hidden cursor-pointer group active:scale-95 transition-transform bg-slate-900 border border-white/10 aspect-square flex flex-col shadow-xl shrink-0"><div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-700/40 to-transparent z-10" /><img src={t.image} alt={t.name} className="absolute inset-0 w-full h-full object-cover opacity-80 group-hover:scale-105 transition-transform duration-700" /><div className="absolute bottom-0 left-0 right-0 p-4 z-20 flex justify-between items-end"><div><h2 className="text-xl font-bold mb-0.5 leading-tight drop-shadow-md text-white">{t.name}</h2><p className="text-[10px] text-slate-200 font-medium">{t.role}</p></div><div className="w-8 h-8 rounded-full bg-white/20 backdrop-blur-md flex items-center justify-center shrink-0 border border-white/20"><ChevronRight className="w-4 h-4 text-white" /></div></div></div> ); })()}
+
+            {/* 2. VOCABOLI DA RIPASSARE */}
+            <div onClick={() => setView('vocabulary')} className="relative rounded-3xl overflow-hidden cursor-pointer group active:scale-95 transition-transform bg-slate-600 border border-white/10 aspect-square flex flex-col shadow-xl shrink-0">
+              <div className="absolute inset-0 bg-gradient-to-br from-amber-900/60 via-amber-800/20 to-transparent z-0 opacity-80 group-hover:scale-125 transition-transform duration-700" /><img src="https://images.unsplash.com/photo-1481627834876-b7833e8f5570?w=600&h=400&fit=crop&q=80" className="absolute inset-0 w-full h-full object-cover opacity-100" />
+              <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-700/40 to-transparent z-10" />
+              <div className="absolute bottom-0 left-0 right-0 p-4 z-20 flex justify-between items-end">
+                <div>
+                  <h2 className="text-lg font-bold mb-0.5 leading-tight text-amber-400 drop-shadow-sm">Vocaboli<br/>da ripassare</h2>
+                  <p className="text-[10px] text-slate-200 font-medium">{Object.keys(vocabulary).length} termini</p>
+</div>
+                <div className="w-8 h-8 rounded-full bg-amber-500/20 backdrop-blur-md flex items-center justify-center shrink-0 border border-amber-500/30 shadow-sm">
+                  <BookOpen className="w-4 h-4 text-amber-300" />
+                </div>
+              </div>
+            </div>
+
+            {/* 3. PERCORSO GUIDATO */}
+            <div onClick={() => setView('path')} className="relative rounded-3xl overflow-hidden cursor-pointer group active:scale-95 transition-transform bg-slate-600 border border-white/10 aspect-square flex flex-col shadow-xl shrink-0">
+              <div className="absolute inset-0 bg-gradient-to-br from-blue-900/70 via-indigo-800/20 to-transparent z-0 opacity-80 group-hover:scale-125 transition-transform duration-700" />
+              <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-700/40 to-transparent z-10" />
+<img src="https://images.unsplash.com/photo-1503220317375-aaad61436b1b?w=600&h=600&fit=crop&q=80" className="absolute inset-0 w-full h-full object-cover opacity-100" />
+              <div className="absolute bottom-0 left-0 right-0 p-4 z-20 flex justify-between items-end">
+                <div>
+                  <h2 className="text-lg font-bold mb-0.5 leading-tight text-white drop-shadow-sm">Percorso<br/>Guidato</h2>
+                  <p className="text-[10px] text-indigo-200 font-medium">{completedCount}/{totalTopics} completati</p>
+                </div>
+                <div className="w-8 h-8 rounded-full bg-indigo-500/30 backdrop-blur-md flex items-center justify-center shrink-0 border border-indigo-500/40 shadow-sm">
+                  <Map className="w-4 h-4 text-indigo-200" />
+                </div>
+              </div>
+            </div>
+
+            {/* 4. RIPASSO FLASHCARDS */}
+            <div onClick={() => dueFlashcardsCount > 0 ? startFlashcards() : setView('flashcards')} className={`relative rounded-3xl overflow-hidden cursor-pointer group active:scale-95 transition-transform aspect-square flex flex-col shadow-xl shrink-0 ${dueFlashcardsCount > 0 ? 'bg-indigo-950 border-indigo-500/50 shadow-[0_0_15px_rgba(79,70,229,0.3)]' : 'bg-slate-600 border-white/10'}`}>
+              <div className={`absolute inset-0 bg-gradient-to-br z-0 opacity-90 group-hover:scale-125 transition-transform duration-700 ${dueFlashcardsCount > 0 ? 'from-violet-800/80 via-fuchsia-900/30 to-transparent' : 'from-slate-800/60 via-slate-700/20 to-transparent'}`} />
+              <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-700/40 to-transparent z-10" />
+<img src="https://images.unsplash.com/photo-1606326608606-aa0b62935f2b?w=600&h=600&fit=crop&q=80" className="absolute inset-0 w-full h-full object-cover opacity-100" />
+              <div className="absolute bottom-0 left-0 right-0 p-4 z-20 flex justify-between items-end">
+                <div>
+                  <h2 className="text-lg font-bold mb-0.5 leading-tight text-white drop-shadow-sm">Ripasso<br/>Flashcards</h2>
+                  {dueFlashcardsCount > 0 ? (
+                      <p className="text-[10px] text-white font-bold bg-indigo-600 px-1.5 py-0.5 rounded inline-block mt-1 shadow-sm">🔥 {dueFlashcardsCount} in scadenza</p>
+                  ) : (
+                      <p className="text-[10px] text-slate-300 font-medium mt-1">Tutto fatto</p>
+                  )}
+                </div>
+                <div className={`w-8 h-8 rounded-full backdrop-blur-md flex items-center justify-center shrink-0 border shadow-sm ${dueFlashcardsCount > 0 ? 'bg-indigo-500 border-indigo-400 text-white' : 'bg-slate-600 border-slate-700 text-slate-300'}`}>
+                  <Brain className="w-4 h-4" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* GRIGLIA SECONDARIA 4 PICCOLI QUADRATINI */}
+          <div className="grid grid-cols-4 gap-3 mb-8">
+            <div onClick={() => setView('known_words')} className="relative overflow-hidden bg-slate-900/80 backdrop-blur-sm border border-white/10 rounded-2xl aspect-square flex flex-col items-center justify-center cursor-pointer hover:border-emerald-500/50 transition-colors active:scale-95 shadow-md p-2 text-center group">
+              <div className="absolute inset-0 bg-gradient-to-br from-emerald-900/50 via-emerald-900/10 to-transparent opacity-60 group-hover:scale-125 transition-transform duration-700 group-hover:opacity-100 z-0" />
+<img src="https://images.unsplash.com/photo-1512314889357-e157c22f938d?w=400&h=400&fit=crop&q=80" className="absolute inset-0 w-full h-full object-cover opacity-100" />
+              <div className="relative z-10 w-8 h-8 rounded-full bg-emerald-500/20 flex items-center justify-center text-emerald-400 mb-1.5 group-hover:scale-110 transition-transform border border-emerald-500/30">
+                <CheckCircle2 className="w-4 h-4" />
+              </div>
+              <span className="relative z-10 text-[10px] font-bold text-slate-200 leading-tight group-hover:text-emerald-300 transition-colors">Parole<br/>Note</span>
+            </div>
+
+            <div onClick={() => setView('grammar_path')} className="relative overflow-hidden bg-slate-900/80 backdrop-blur-sm border border-white/10 rounded-2xl aspect-square flex flex-col items-center justify-center cursor-pointer hover:border-blue-500/50 transition-colors active:scale-95 shadow-md p-2 text-center group">
+              <div className="absolute inset-0 bg-gradient-to-br from-blue-900/50 via-blue-900/10 to-transparent opacity-60 group-hover:scale-125 transition-transform duration-700 group-hover:opacity-100 z-0" />
+<img src="https://images.unsplash.com/photo-1456513080510-7bf3a84b82f8?w=400&h=400&fit=crop&q=80" className="absolute inset-0 w-full h-full object-cover opacity-100" />
+              <div className="relative z-10 w-8 h-8 rounded-full bg-blue-500/20 flex items-center justify-center text-blue-400 mb-1.5 group-hover:scale-110 transition-transform border border-blue-500/30">
+                <BookA className="w-4 h-4" />
+              </div>
+              <span className="relative z-10 text-[10px] font-bold text-slate-200 leading-tight group-hover:text-blue-300 transition-colors">Grammar</span>
+            </div>
+
+            <div onClick={() => setView('phonetics_path')} className="relative overflow-hidden bg-slate-900/80 backdrop-blur-sm border border-white/10 rounded-2xl aspect-square flex flex-col items-center justify-center cursor-pointer hover:border-rose-500/50 transition-colors active:scale-95 shadow-md p-2 text-center group">
+              <div className="absolute inset-0 bg-gradient-to-br from-rose-900/50 via-rose-900/10 to-transparent opacity-60 group-hover:scale-125 transition-transform duration-700 group-hover:opacity-100 z-0" />
+<img src="https://images.unsplash.com/photo-1478737270239-2f02b77fc618?w=400&h=400&fit=crop&q=80" className="absolute inset-0 w-full h-full object-cover opacity-100" />
+              <div className="relative z-10 w-8 h-8 rounded-full bg-rose-500/20 flex items-center justify-center text-rose-400 mb-1.5 group-hover:scale-110 transition-transform border border-rose-500/30">
+                <Mic className="w-4 h-4" />
+              </div>
+              <span className="relative z-10 text-[10px] font-bold text-slate-200 leading-tight group-hover:text-rose-300 transition-colors">Fonetica</span>
+            </div>
+
+            <div className="relative overflow-hidden bg-slate-900/50 backdrop-blur-sm border border-white/5 rounded-2xl aspect-square flex flex-col items-center justify-center cursor-not-allowed shadow-sm p-2 text-center opacity-70 group">
+              <div className="absolute inset-0 bg-gradient-to-br from-slate-800/60 via-slate-700/10 to-transparent opacity-50 z-0" />
+              <div className="relative z-10 w-8 h-8 rounded-full bg-slate-600/80 flex items-center justify-center text-slate-400 mb-1.5 border border-white/10">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <span className="relative z-10 text-[10px] font-bold text-slate-400 leading-tight">In arrivo</span>
+            </div>
+          </div>
+
+          <div className="bg-slate-900/60 backdrop-blur-md rounded-3xl p-5 border border-white/10 shrink-0 mb-8 shadow-xl">
+             <h3 className="text-lg font-bold mb-1 flex items-center gap-2"><BookOpen className="w-5 h-5 text-indigo-400" /> Aggiungi / Ripristina</h3>
+             <p className="text-[11px] text-slate-300 mb-4 leading-relaxed">
+               Incolla qui i tuoi salvataggi precedenti o aggiungi parole manualmente:<br/>
+               <span className="text-emerald-400 font-mono bg-emerald-500/10 px-1 rounded">+parola lvl 1 18/05/26 (trad)</span> (conosciuta) • <br className="sm:hidden"/><span className="text-amber-400 font-mono bg-amber-500/10 px-1 rounded mt-1 sm:mt-0 inline-block">-parola (trad)3</span> (da studiare)
+             </p>
+             <textarea
+               value={manualVocabInput}
+               onChange={(e) => setManualVocabInput(e.target.value)}
+               className="w-full bg-slate-600/80 border border-white/10 rounded-xl p-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 mb-3 min-h-[100px] resize-none font-mono shadow-inner"
+               placeholder="Incolla qui i tuoi dati..."
+             />
+             <button 
+               onClick={handleManualImport} 
+               disabled={!manualVocabInput.trim() || importSuccess}
+               className={`w-full font-semibold py-3.5 rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer font-sans shadow-lg ${importSuccess ? 'bg-emerald-600 text-white shadow-emerald-500/20' : 'bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 disabled:hover:bg-indigo-600 shadow-indigo-500/20'}`}
+             >
+               {importSuccess ? <><Check className="w-5 h-5" /> Fatto!</> : <><Copy className="w-4 h-4" /> Importa Dati</>}
+             </button>
+          </div>
+        </div>
+      </div>
+    );
+  } else {
+    appContent = (
+      <div className="h-screen flex flex-col bg-slate-600 text-white font-sans overflow-hidden relative">
+        <div className="absolute inset-0 z-0">
+          <img src={tutor.image} alt={tutor.name} className={`w-full h-full object-cover transition-transform duration-1000 ${isAiSpeaking ? 'scale-105' : 'scale-100'}`} />
+          <div className="absolute inset-0 bg-gradient-to-b from-indigo-700/80 via-slate-700/90 to-slate-700/95" />
+        </div>
+
+        <div className="relative z-10 pt-6 px-4 flex justify-between items-center">
+          <button onClick={handleEndCall} className="w-10 h-10 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/10 hover:bg-white/20 transition-colors z-50 cursor-pointer shrink-0 shadow-md">
+            <ArrowLeft className="w-5 h-5 text-white" />
+          </button>
+          
+          <div className="text-center flex flex-col items-center z-50 flex-1 px-2">
+            <div className="flex items-center justify-center gap-2 mb-1 w-full">
+              <h2 className="font-semibold text-lg drop-shadow-md truncate">{tutor.name}</h2>
+              <button onClick={() => setShowTopicMenu(true)} className="flex items-center gap-1 text-[10px] bg-white/10 hover:bg-white/20 border border-white/20 px-2.5 py-1 rounded-full transition-colors backdrop-blur-md cursor-pointer font-bold tracking-wide shadow-sm max-w-[120px]">
+                <MessageSquare className="w-3 h-3 text-indigo-300 shrink-0 drop-shadow-sm" /> 
+                <span className="truncate">{selectedTopic}</span>
+                <ChevronDown className="w-3 h-3 text-slate-300 shrink-0"/>
+              </button>
+            </div>
+            <p className={`text-[10px] uppercase font-bold tracking-wider drop-shadow-md ${isAiSpeaking ? tutor.theme : 'text-slate-300'}`}>
+              {isAiSpeaking ? 'Sta parlando...' : 'Madrelingua'}
+            </p>
+          </div>
+
+          <div className="flex gap-2 shrink-0 items-center">
+            <div className="flex bg-white/10 backdrop-blur-md border border-white/20 rounded-full p-0.5 h-9 items-center mr-1 shadow-sm">
+              <button onClick={() => setMicLang('en-US')} className={`text-[10px] font-bold px-2.5 h-full rounded-full transition-colors cursor-pointer ${micLang === 'en-US' ? 'bg-indigo-600 text-white shadow-sm' : 'text-white/70 hover:text-white'}`}>EN</button>
+              <button onClick={() => setMicLang('it-IT')} className={`text-[10px] font-bold px-2.5 h-full rounded-full transition-colors cursor-pointer ${micLang === 'it-IT' ? 'bg-indigo-600 text-white shadow-sm' : 'text-white/70 hover:text-white'}`}>IT</button>
+            </div>
+            
+            <button onClick={() => setShowVocabMenu(!showVocabMenu)} className={`w-10 h-10 rounded-full backdrop-blur-md flex items-center justify-center border transition-colors relative cursor-pointer shadow-md ${showVocabMenu ? 'bg-amber-500/30 border-amber-500/50 text-amber-300' : 'bg-white/10 border-white/20 text-white hover:bg-white/20'}`}>
+              <BookOpen className="w-5 h-5" />
+              {Object.keys(vocabulary).length > 0 && <span className="absolute -top-1 -right-1 w-4 h-4 bg-amber-500 rounded-full text-[9px] font-bold flex items-center justify-center text-slate-900 border-2 border-slate-900 shadow-sm">{Object.keys(vocabulary).length}</span>}
+            </button>
+            <button onClick={() => { setAudioEnabled(!audioEnabled); if (audioEnabled && audioRef.current) { audioRef.current.pause(); setIsAiSpeaking(false); } }} className={`w-10 h-10 rounded-full backdrop-blur-md flex items-center justify-center border transition-colors cursor-pointer shadow-md ${audioEnabled ? 'bg-white/10 border-white/20 text-white hover:bg-white/20' : 'bg-red-500/30 border-red-500/50 text-red-300'}`}>
+              {audioEnabled ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+            </button>
+          </div>
+        </div>
+
+        {showTopicMenu && (
+          <div className="fixed inset-0 z-50 bg-slate-600/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 animate-in fade-in">
+            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-5 w-full max-w-sm shadow-2xl flex flex-col max-h-[85vh] animate-in slide-in-from-bottom-4">
+              <div className="flex justify-between items-center mb-4 shrink-0">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                   <MessageSquare className="w-5 h-5 text-indigo-400" />
+                   Scegli l'Argomento
+                </h3>
+                <button onClick={() => setShowTopicMenu(false)} className="text-slate-400 hover:text-white cursor-pointer p-1"><X className="w-5 h-5"/></button>
+              </div>
+              
+              <div className="flex-1 overflow-y-auto pr-2 space-y-2 [&::-webkit-scrollbar]:hidden">
+                <button 
+                   onClick={() => { setSelectedTopic('Chat libera'); setShowTopicMenu(false); }}
+                   className={`w-full text-left px-4 py-3 rounded-xl border transition-all cursor-pointer ${selectedTopic === 'Chat libera' ? 'bg-indigo-600 border-indigo-500 text-white shadow-md' : 'bg-slate-600 border-slate-700 text-slate-300 hover:bg-slate-600'}`}
+                >
+                   <div className="font-bold">💬 Chat Libera</div>
+                   <div className="text-[10px] opacity-70 mt-0.5">Parla di qualsiasi cosa, nessun limite.</div>
+                </button>
+
+                {Object.entries(TOPICS).map(([level, topics]) => (
+                  <div key={level} className="bg-slate-600/50 border border-slate-700/50 rounded-xl overflow-hidden">
+                     <button 
+                        onClick={() => setExpandedLevel(expandedLevel === level ? null : level)}
+                        className="w-full text-left px-4 py-3 font-bold text-slate-200 flex justify-between items-center cursor-pointer hover:bg-slate-600 transition-colors"
+                     >
+                        {level}
+                        {expandedLevel === level ? <ChevronUp className="w-4 h-4"/> : <ChevronDown className="w-4 h-4"/>}
+                     </button>
+                     {expandedLevel === level && (
+                        <div className="px-2 pb-2 space-y-1">
+                           {topics.map(t => (
+                              <button 
+                                 key={t.title}
+                                 onClick={() => { setSelectedTopic(t.title); setShowTopicMenu(false); }}
+                                 className={`w-full text-left px-3 py-2.5 rounded-lg border transition-all cursor-pointer ${selectedTopic === t.title ? 'bg-indigo-500/20 border-indigo-500/50 text-indigo-300' : 'border-transparent text-slate-300 hover:bg-slate-600 hover:border-slate-600'}`}
+                              >
+                                 <div className="font-bold text-sm">{t.title}</div>
+                                 <div className="text-[10px] opacity-70 mt-0.5">{t.desc}</div>
+                              </button>
+                           ))}
+                        </div>
+                     )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showVocabMenu && (
+          <div className="absolute top-20 right-4 w-72 bg-slate-900/95 backdrop-blur-xl border border-white/10 rounded-2xl p-4 z-50 shadow-2xl animate-in fade-in slide-in-from-top-4 flex flex-col max-h-[70vh]">
+            
+            <div className="flex items-center justify-between mb-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-sm text-white">Vocabolario Bilingue</h3>
+                {Object.keys(vocabulary).length > 0 && (
+                  <button onClick={handleExportVocab} className="text-[10px] bg-slate-600 hover:bg-slate-600 px-2 py-1 rounded border border-white/10 flex items-center gap-1 transition-colors text-white cursor-pointer shadow-sm">
+                    {exportCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <><Copy className="w-3 h-3 text-slate-400"/> Copia Tutti</>}
+                  </button>
+                )}
+              </div>
+              <button onClick={() => setShowVocabMenu(false)} className="text-slate-400 hover:text-white ml-2 cursor-pointer bg-slate-600/50 rounded-full p-1"><X className="w-4 h-4" /></button>
+            </div>
+
+            <div className="mb-3 bg-slate-600/80 rounded-xl p-3 border border-white/5 shrink-0 shadow-inner">
+              <div className="flex justify-between items-center mb-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider">🎯 Focus Attuale ({activeBatch.length}/10)</span>
+                  <button 
+                    onClick={() => setIsReviewEnabled(!isReviewEnabled)}
+                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold transition-colors border cursor-pointer ${isReviewEnabled ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' : 'bg-slate-600 text-slate-500 border-slate-700'}`}
+                    title={isReviewEnabled ? "Ripasso Attivo: l'IA cercherà di usare queste parole" : "Ripasso Disattivato: l'IA ignorerà la lista"}
+                  >
+                     <Power className="w-3 h-3" /> {isReviewEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+                <button onClick={refreshBatch} className="text-[10px] bg-slate-600 hover:bg-slate-600 px-2 py-1 rounded border border-white/10 flex items-center gap-1 transition-colors text-white cursor-pointer shadow-sm">
+                  🔄 Ricarica
+                </button>
+              </div>
+              {activeBatch.length === 0 ? (
+                 <p className="text-[10px] text-slate-400 italic">Tutte le parole eleggibili sono state ripassate oggi.</p>
+              ) : (
+                 <div className={`flex flex-wrap gap-1.5 transition-opacity ${!isReviewEnabled ? 'opacity-80 grayscale' : 'opacity-100'}`}>
+                   {activeBatch.map(key => (
+                      <span key={key} className="text-[10px] bg-indigo-500/20 text-indigo-200 border border-indigo-500/30 px-2 py-0.5 rounded-full">{vocabulary[key]?.word}</span>
+                   ))}
+                 </div>
+              )}
+            </div>
+
+            <hr className="border-white/10 mb-3 shrink-0"/>
+
+            {Object.keys(vocabulary).length === 0 ? (
+              <p className="text-xs text-slate-400 italic">Evidenzia il testo per salvare nuovi termini, o importali dalla Home.</p>
+            ) : (
+              <ul className="space-y-2 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden flex-1">
+                {Object.entries(vocabulary).map(([key, data]) => (
+                  <li key={key} className={`flex justify-between items-start bg-white/5 rounded-lg p-2 border ${data.needsDisambiguation ? 'border-red-500/50' : 'border-white/5'} gap-2`}>
+                    <div className="flex flex-col flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5">
+                         <span className="text-sm font-bold text-amber-100 break-words drop-shadow-sm">{data.word}</span>
+                         <div className="flex gap-1 shrink-0">
+                            <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(data.word, tutor?.voice || 'Kore', false); }} className="text-amber-100/50 hover:text-amber-100 transition cursor-pointer" title="Ascolta Normale">
+                               <Volume2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(data.word, tutor?.voice || 'Kore', true); }} className="text-amber-100/50 hover:text-amber-100 transition cursor-pointer" title="Ascolta Lentamente">
+                               <Turtle className="w-3.5 h-3.5" />
+                            </button>
+                         </div>
+                         {data.needsDisambiguation && (
+                            <button onClick={() => { setView('vocabulary'); setShowVocabMenu(false); }} className="text-red-400 hover:text-red-300" title="Significato ambiguo: vai nella schermata Vocaboli per risolvere">
+                               <AlertCircle className="w-3.5 h-3.5" />
+                            </button>
+                         )}
+                      </div>
+                      <span className={`text-[10px] italic break-words mt-0.5 ${data.translation === '⏳ Traduzione...' ? 'text-indigo-400 animate-pulse' : data.needsDisambiguation ? 'text-red-300' : 'text-slate-300'}`}>
+                        {data.translation}
+                      </span>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0 mt-0.5">
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded border shadow-inner ${data.count >= 10 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' : 'bg-amber-500/20 text-amber-300 border-amber-500/30'}`}>
+                        {data.count >= 10 ? '✓' : `${data.count}/10`}
+                      </span>
+                      <button onClick={() => handleSetVocabulary(v => { const n = {...v}; delete n[key]; return n;})} className="text-slate-500 hover:text-red-400 mt-1 cursor-pointer bg-black/20 rounded-full p-1"><X className="w-3 h-3" /></button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        <div className="relative z-10 flex-1 overflow-y-auto px-4 pb-4 pt-4 flex flex-col [&::-webkit-scrollbar]:hidden" style={{ maskImage: 'linear-gradient(to bottom, transparent, black 15%, black)', WebkitMaskImage: 'linear-gradient(to bottom, transparent, black 15%, black)' }}>
+          <div className="mt-auto space-y-4">
+            {messages.map((msg, idx) => (
+              <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                <div onClick={() => handleBubbleClick(idx)} className={`group relative max-w-[85%] rounded-2xl px-4 py-3 backdrop-blur-md text-sm md:text-base leading-relaxed shadow-lg cursor-pointer transition-all active:scale-[0.98] ${msg.role === 'user' ? 'bg-indigo-600/90 text-white rounded-br-sm border border-indigo-500/50 shadow-[0_4px_15px_rgba(79,70,229,0.2)]' : 'bg-slate-900/80 text-slate-100 rounded-bl-sm border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.3)]'}`}>
+                <div className={`absolute ${msg.role === 'user' ? '-left-8' : '-right-8'} top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col gap-1`}>
+                  <Languages className="w-5 h-5 text-white/50" />
+                </div>
+                <div className="flex justify-between items-start gap-3">
+                    <p className="tracking-wide select-text chat-bubble-text flex-1">{renderMessageTextWithPhrases(msg.text, msg.role === 'model', msg.highlights)}</p>
+                    {msg.role === 'model' && (
+                        <div className="flex gap-1 shrink-0 mt-0.5 opacity-80 hover:opacity-100 transition-opacity">
+                            <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(msg.text, tutor.voice, false); }} className="p-1.5 bg-slate-900/50 rounded-full hover:bg-slate-600/50 transition text-white border border-white/10 cursor-pointer shadow-sm" title="Ascolta Normale">
+                               <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                            </button>
+                            <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(msg.text, tutor.voice, true); }} className="p-1.5 bg-slate-900/50 rounded-full hover:bg-slate-600/50 transition text-white border border-white/10 cursor-pointer shadow-sm" title="Ascolta Lentamente">
+                               <Turtle className="w-3.5 h-3.5 text-emerald-300" />
+                            </button>
+                        </div>
+                    )}
+                </div>
+                
+                {msg.showTranslation && (
+                  <div className={`mt-3 pt-3 border-t text-sm font-medium animate-in fade-in slide-in-from-top-1 ${msg.role === 'user' ? 'border-indigo-400/50 text-indigo-100' : 'border-slate-600/50 text-emerald-300'}`}>
+                    {msg.isTranslating ? (
+                      <span className="flex items-center gap-2 opacity-70"><Loader2 className="w-4 h-4 animate-spin" /> Traduzione...</span>
+                    ) : (
+                      <div className="flex justify-between items-start gap-2 whitespace-pre-wrap">
+                        <span className="flex items-start gap-2 flex-1"><Languages className="w-4 h-4 mt-0.5 shrink-0 opacity-70" />{msg.translation}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+          {isListening && liveTranscript && (
+            <div className="flex flex-col items-end"><div className="max-w-[85%] rounded-2xl px-4 py-3 backdrop-blur-md text-sm md:text-base leading-relaxed bg-indigo-600/70 text-white/90 rounded-br-sm border border-indigo-500/40 italic shadow-lg">{liveTranscript} <span className="animate-pulse font-bold text-amber-300">...</span></div></div>
+          )}
+          {isLoading && (
+            <div className="flex flex-col items-start">
+              <div className="max-w-[85%] rounded-2xl px-5 py-4 backdrop-blur-md bg-slate-900/80 rounded-bl-sm border border-white/10 flex gap-2 shadow-lg">
+                <div className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce"></div>
+                <div className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
+                <div className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce" style={{ animationDelay: '0.4s' }}></div>
+              </div>
+            </div>
+          )}
+          <div ref={chatEndRef} className="h-2" />
+        </div>
+      </div>
+
+      {reviewQueue.length > 0 && (
+        <div className="absolute inset-x-0 bottom-40 z-50 px-4 animate-in slide-in-from-bottom-10">
+          <div className="bg-slate-900/95 backdrop-blur-xl border border-amber-500/50 rounded-3xl p-6 shadow-2xl flex flex-col items-center text-center">
+            <Sparkles className="w-10 h-10 text-amber-400 mb-3 drop-shadow-[0_0_8px_rgba(251,191,36,0.5)]" />
+            <div className="flex items-center justify-center gap-2 mb-2">
+                <h3 className="text-white font-bold text-lg drop-shadow-md">Hai incontrato "{vocabulary[reviewQueue[0]]?.word}" 10 volte!</h3>
+                <div className="flex gap-1 shrink-0">
+                   <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(vocabulary[reviewQueue[0]]?.word, tutor?.voice || 'Kore', false); }} className="p-1.5 bg-slate-600 rounded-full hover:bg-slate-600 text-amber-300 transition cursor-pointer shadow-sm" title="Ascolta Normale">
+                      <Volume2 className="w-4 h-4" />
+                   </button>
+                   <button onClick={(e) => { e.stopPropagation(); unlockAudio(); speakTextWithGemini(vocabulary[reviewQueue[0]]?.word, tutor?.voice || 'Kore', true); }} className="p-1.5 bg-slate-600 rounded-full hover:bg-slate-600 text-amber-300 transition cursor-pointer shadow-sm" title="Ascolta Lentamente">
+                      <Turtle className="w-4 h-4" />
+                   </button>
+                </div>
+            </div>
+            <p className="text-sm text-slate-300 mb-6">Ti ricordi il significato o ti serve ancora fare pratica?</p>
+            <div className="flex gap-3 w-full">
+              <button onClick={() => { handleSetVocabulary(v => ({...v, [reviewQueue[0]]: {...v[reviewQueue[0]], count: 0}})); setReviewQueue(q => q.slice(1)); }} className="flex-1 bg-slate-600 hover:bg-slate-600 text-white rounded-xl py-3 text-sm font-semibold transition-colors border border-white/10 cursor-pointer shadow-md">Mantieni</button>
+              <button 
+                onClick={() => { 
+                    const data = vocabulary[reviewQueue[0]];
+                    handleSetKnownWords(v => ({...v, [reviewQueue[0]]: { ...data, srsLevel: 1, lastReviewedAt: Date.now() }}));
+                    handleSetVocabulary(v => { const n = {...v}; delete n[reviewQueue[0]]; return n; }); 
+                    setReviewQueue(q => q.slice(1)); 
+                }} 
+                className="flex-1 bg-amber-500 hover:bg-amber-400 text-amber-950 rounded-xl py-3 text-sm font-bold transition-colors cursor-pointer shadow-lg shadow-amber-500/20"
+              >
+                Imparata!
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="relative z-20 bg-slate-600/95 backdrop-blur-xl rounded-t-[2.5rem] pt-6 pb-8 px-6 border-t border-white/10 flex flex-col items-center min-h-[160px] shadow-[0_-10px_40px_rgba(0,0,0,0.5)]">
+        {lastCorrection && !isListening && !isLoading && reviewQueue.length === 0 && !selectedText && (
+          <div className="absolute -top-16 left-4 right-4 bg-gradient-to-r from-amber-600 to-amber-700 text-amber-50 p-4 rounded-2xl shadow-xl transform transition-all animate-in slide-in-from-bottom-4 z-30 border border-amber-400/50">
+            <div className="flex gap-3 items-start relative">
+              <Info className="w-6 h-6 shrink-0 mt-0.5 text-amber-200 drop-shadow-sm" />
+              <div className="flex-1 pr-6">
+                <p className="text-[10px] font-bold uppercase tracking-widest text-amber-200 mb-2 opacity-90 drop-shadow-sm">Proposta Madrelingua</p>
+                
+                {lastCorrection.grammarTag && GRAMMAR_MATRIX[lastCorrection.grammarTag] && (
+                  <div className="mb-3 bg-black/20 rounded-xl p-3 border border-amber-400/20 shadow-inner">
+                    <div className="flex items-center gap-1.5 mb-1.5">
+                       <Sparkles className="w-4 h-4 text-amber-300" />
+                       <span className="text-sm font-bold text-amber-100">{GRAMMAR_MATRIX[lastCorrection.grammarTag].title}</span>
+                    </div>
+                    <ul className="space-y-1">
+                      {GRAMMAR_MATRIX[lastCorrection.grammarTag].rules.map((rule, rIdx) => (
+                        <li key={rIdx} className="text-xs text-amber-100/90 pl-4 relative before:content-['•'] before:absolute before:left-0 before:text-amber-400/70">
+                           {rule}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                
+                <div className="bg-amber-950/40 rounded-lg p-3 border border-amber-500/30 flex justify-between items-center mb-2 shadow-inner">
+                  <span className="text-sm font-bold text-white italic drop-shadow-sm">"{lastCorrection.correction}"</span>
+                  <div className="flex gap-1 shrink-0 ml-2">
+                      <button onClick={() => { unlockAudio(); speakTextWithGemini(lastCorrection.correction, tutor.voice, false); }} className="p-1.5 bg-amber-700/50 rounded-full hover:bg-amber-600 transition cursor-pointer shadow-sm" title="Ascolta Normale">
+                         <Volume2 className="w-4 h-4 text-amber-100" />
+                      </button>
+                      <button onClick={() => { unlockAudio(); speakTextWithGemini(lastCorrection.correction, tutor.voice, true); }} className="p-1.5 bg-amber-700/50 rounded-full hover:bg-amber-600 transition cursor-pointer shadow-sm" title="Ascolta Lentamente">
+                         <Turtle className="w-4 h-4 text-amber-100" />
+                      </button>
+                  </div>
+                </div>
+                {lastCorrection.explanation && (
+                  <button onClick={() => setShowExplanation(!showExplanation)} className="flex items-center gap-1 text-xs font-semibold text-amber-200 hover:text-white transition-colors py-1 cursor-pointer">
+                    <BookA className="w-3 h-3" /> Perché è sbagliato? {showExplanation ? <ChevronUp className="w-3 h-3"/> : <ChevronDown className="w-3 h-3"/>}
+                  </button>
+                )}
+                {showExplanation && (
+                  <div className="mt-2 text-sm bg-black/30 p-3 rounded-lg border border-amber-500/30 text-amber-50 animate-in fade-in slide-in-from-top-2 shadow-inner">
+                    {lastCorrection.explanation}
+                  </div>
+                )}
+              </div>
+              <button onClick={() => setLastCorrection(null)} className="absolute right-0 top-0 shrink-0 opacity-70 hover:opacity-100 bg-amber-900/50 p-1 rounded-full cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+          </div>
+        )}
+
+        <div className="w-full max-w-sm mt-2">
+          {selectedText ? (
+             <div className="flex items-center justify-between bg-gradient-to-r from-amber-500 to-amber-600 rounded-2xl p-4 shadow-xl w-full animate-in slide-in-from-bottom-4 border border-amber-400">
+               <div className="flex flex-col overflow-hidden mr-2 flex-1">
+                 <span className="text-amber-950 text-[10px] font-bold uppercase tracking-wider mb-1">
+                   {isExtractingVocab ? "Salvataggio..." : "Aggiungi al vocabolario"}
+                 </span>
+                 <div className="flex items-start gap-2">
+                     <span className="text-white font-semibold leading-tight break-words drop-shadow-sm">
+                       {isExtractingVocab ? <Loader2 className="w-4 h-4 animate-spin inline mr-1"/> : `"${selectedText}"`}
+                     </span>
+                     {!isExtractingVocab && (
+                         <div className="flex gap-1 shrink-0 pt-0.5">
+                            <button onClick={() => { unlockAudio(); speakTextWithGemini(selectedText, tutor?.voice || 'Kore', false); }} className="p-1 bg-amber-700/50 rounded-full hover:bg-amber-700 transition cursor-pointer text-amber-100 shadow-sm" title="Ascolta Normale">
+                               <Volume2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button onClick={() => { unlockAudio(); speakTextWithGemini(selectedText, tutor?.voice || 'Kore', true); }} className="p-1 bg-amber-700/50 rounded-full hover:bg-amber-700 transition cursor-pointer text-amber-100 shadow-sm" title="Ascolta Lentamente">
+                               <Turtle className="w-3.5 h-3.5" />
+                            </button>
+                         </div>
+                     )}
+                 </div>
+                 
+                 {!isExtractingVocab && (
+                     <span className="text-amber-100/90 text-xs mt-1 flex items-start gap-1 font-medium break-words whitespace-normal">
+                       {isTranslatingSelection ? <Loader2 className="w-3 h-3 animate-spin shrink-0 mt-0.5" /> : quickTranslation ? <><span className="shrink-0 mt-0.5">🇮🇹</span> <span>{quickTranslation}</span></> : null}
+                     </span>
+                   )}
+                   
+                 </div>
+                 <div className="flex gap-2 shrink-0 items-center">
+                   <button disabled={isExtractingVocab} onClick={() => { window.getSelection().removeAllRanges(); setSelectedText(''); }} className="w-10 h-10 rounded-full bg-amber-700/50 flex items-center justify-center text-amber-100 hover:bg-amber-700 disabled:opacity-50 cursor-pointer shadow-sm"><X className="w-5 h-5"/></button>
+                   <button disabled={isExtractingVocab} onClick={() => handleSmartAddVocab(selectedText)} className="w-10 h-10 rounded-full bg-slate-900 flex items-center justify-center text-white hover:bg-slate-600 disabled:opacity-50 shadow-lg cursor-pointer"><Check className="w-5 h-5"/></button>
+                 </div>
+               </div>
+            ) : !showKeyboard ? (
+              <div className="flex flex-col items-center w-full">
+                <div className="relative mb-4">
+                  {isListening && (
+                    <>
+                      <div className="absolute inset-0 rounded-full bg-indigo-500 animate-ping opacity-30" style={{ animationDuration: '2s' }} />
+                      <div className="absolute inset-[-15px] rounded-full border border-indigo-500/50 animate-pulse" />
+                    </>
+                  )}
+                  <button
+                  onClick={toggleMicrophone}
+                  disabled={isLoading || reviewQueue.length > 0}
+                  className={`relative z-10 w-20 h-20 rounded-full flex items-center justify-center transition-all duration-300 shadow-2xl cursor-pointer ${
+                    autoMicMode ? 'bg-indigo-600 shadow-indigo-500/50' : 'bg-white text-slate-900 hover:scale-105 disabled:opacity-50 disabled:scale-100'
+                  } ${isListening ? 'scale-110' : 'scale-100'}`}
+                >
+                  <Mic className={`w-8 h-8 ${autoMicMode ? 'text-white' : 'text-slate-900'}`} />
+                </button>
+              </div>
+              <div className="flex items-center text-slate-400 w-full justify-between px-4">
+                 <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">{isListening ? 'In ascolto...' : autoMicMode ? 'In attesa...' : 'Tocca il microfono'}</span>
+                 <button onClick={() => { setShowKeyboard(true); setAutoMicMode(false); try{ recognitionRef.current?.stop(); }catch(e){} }} disabled={reviewQueue.length > 0} className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest hover:text-white transition-colors cursor-pointer disabled:opacity-50 bg-slate-900 border border-white/10 rounded-full px-4 py-2 shadow-md">
+                   <Keyboard className="w-4 h-4" /> Tastiera
+                 </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 w-full animate-in fade-in slide-in-from-bottom-4">
+               <form onSubmit={(e) => { 
+                  e.preventDefault(); 
+                  unlockAudio(); 
+                  fetchAIResponse(textInput); 
+                }} 
+                className="flex gap-2 w-full"
+              >
+                <div className="relative flex-1">
+                    <input
+                      ref={inputRef}
+                      type="text"
+                      value={textInput}
+                      onChange={(e) => {
+                          setTextInput(e.target.value);
+                          inputSourceRef.current = 'typing'; // User is manually typing
+                      }}
+                      placeholder={`Scrivi in Inglese o Italiano...`}
+                      className="w-full bg-white/10 border border-white/20 rounded-full py-3 pl-4 pr-10 text-white placeholder-slate-400 focus:outline-none focus:border-indigo-400 focus:bg-white/20 transition-all shadow-inner"
+                      disabled={isLoading || reviewQueue.length > 0}
+                    />
+                    <button type="button" onClick={() => { setShowKeyboard(false); setAutoMicMode(true); }} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"><Mic className="w-4 h-4" /></button>
+                  </div>
+                  <button type="submit" disabled={!textInput.trim() || isLoading || reviewQueue.length > 0} className="w-12 h-12 shrink-0 bg-indigo-600 rounded-full flex items-center justify-center disabled:opacity-50 hover:bg-indigo-500 transition-colors cursor-pointer shadow-lg shadow-indigo-500/30">
+                    <Send className="w-5 h-5 text-white ml-1" />
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {appContent}
+      
+      {/* POPUP PER SALVATAGGIO MANUALE (Bypass Sandbox) */}
+      {backupTextToCopy && (
+        <div className="fixed inset-0 z-[100] bg-slate-600/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 shadow-2xl relative flex flex-col items-center min-w-[280px] pt-12 w-full max-w-sm">
+            <button 
+              onClick={() => { setBackupTextToCopy(null); setBackupCopiedAlert(false); }} 
+              className="absolute top-3 right-3 text-slate-400 hover:text-white transition-colors cursor-pointer p-1.5 bg-slate-600 rounded-full"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <button 
+                onClick={() => {
+                  try {
+                    const textArea = document.createElement("textarea");
+                    textArea.value = backupTextToCopy;
+                    document.body.appendChild(textArea);
+                    textArea.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(textArea);
+                    setBackupCopiedAlert(true);
+                    setTimeout(() => { 
+                        setBackupCopiedAlert(false); 
+                        setBackupTextToCopy(null); 
+                    }, 1500);
+                  } catch(e) {
+                    alert("Errore durante la copia.");
+                  }
+                }} 
+                className={`w-full px-6 py-4 rounded-xl font-bold transition-all cursor-pointer shadow-lg flex items-center justify-center gap-2 ${backupCopiedAlert ? 'bg-emerald-600 text-white shadow-emerald-500/20' : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-500/20'}`}
+            >
+              {backupCopiedAlert ? <><CheckCircle2 className="w-5 h-5" /> Copiato!</> : <><Copy className="w-5 h-5" /> Copia negli appunti</>}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <audio 
+        ref={audioRef} 
+        className="hidden" 
+      />
+    </>
+  );
+}
